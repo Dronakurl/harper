@@ -80,6 +80,21 @@ test.describe('language label next to the field', () => {
 		await expect(badge).toHaveCount(0);
 	});
 
+	test('adds no label to a document that is edited as a whole', async ({ context, page }) => {
+		const { options } = await installPlugin(context);
+		await options.close();
+
+		// Like Thunderbird's compose window: whatever is in the document would be saved with it.
+		await page.bringToFront();
+		await page.goto('http://localhost:8081/editable_body.html');
+		await page.locator('body').click();
+		await page.waitForTimeout(1500);
+		await expect(page.locator('harper-language-badge')).toHaveCount(0);
+		expect(await page.evaluate(() => document.documentElement.outerHTML)).not.toContain(
+			'harper-language-badge',
+		);
+	});
+
 	test('hides the language when the option is off', async ({ context, page }) => {
 		const { options } = await installPlugin(context);
 		await options.close();

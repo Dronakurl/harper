@@ -106,7 +106,8 @@ function render(): void {
 		target == null ||
 		!target.isConnected ||
 		language == null ||
-		language.code === ''
+		language.code === '' ||
+		isEditableDocument()
 	) {
 		hide();
 		return;
@@ -129,6 +130,15 @@ function render(): void {
 	host!.style.display = visible ? 'block' : 'none';
 	host!.style.top = `${top}px`;
 	host!.style.left = `${right - host!.offsetWidth}px`;
+}
+
+/**
+ * Whether the whole document is being edited (Thunderbird's compose window, a rich editor in an
+ * iframe). Such a document is saved as a whole, the label included even outside `<body>`, so it
+ * gets no label; Thunderbird shows the language on its toolbar button instead.
+ */
+function isEditableDocument(): boolean {
+	return document.designMode === 'on' || document.body?.isContentEditable === true;
 }
 
 function create(): void {
