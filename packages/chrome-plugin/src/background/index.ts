@@ -461,7 +461,16 @@ async function handleSetLanguage(req: SetLanguageRequest): Promise<UnitResponse>
 }
 
 async function handleSetDialect(req: SetDialectRequest): Promise<UnitResponse> {
-	await setDialect(req.dialect);
+	// Every options page sends its dialect when it opens. Rebuilding the linter outside the
+	// `linterReady` chain could run alongside a language switch, and the two builds then dispose
+	// each other's linter; an unchanged dialect needs no rebuild at all.
+	const changed = linterReady.then(async () => {
+		if (req.dialect !== (await getDialect())) {
+			await setDialect(req.dialect);
+		}
+	});
+	linterReady = changed.catch((err) => console.error('Failed to set dialect:', err));
+	await changed;
 
 	return createUnitResponse();
 }
@@ -628,9 +637,21 @@ async function handleGetLintDescriptions(
 }
 
 async function handleSetUserDictionary(req: SetUserDictionaryRequest): Promise<UnitResponse> {
-	await ensureLinterReady();
-	await resetDictionary();
-	await addToDictionary(req.words);
+	// Every options page sends the dictionary when it opens. Resetting it rebuilds the linter, so it
+	// waits its turn in `linterReady` (a language switch may be under way) and is skipped when the
+	// words are the same.
+	const changed = linterReady.then(async () => {
+		// The options page sends the words sorted.
+		const stored = (await getUserDictionary()).toSorted();
+		const words = req.words.toSorted();
+		const same = stored.length === words.length && stored.every((w, i) => w === words[i]);
+		if (!same) {
+			await resetDictionary();
+			await addToDictionary(req.words);
+		}
+	});
+	linterReady = changed.catch((err) => console.error('Failed to set the user dictionary:', err));
+	await changed;
 
 	return createUnitResponse();
 }
@@ -1071,7 +1092,7 @@ async function isDomainSet(domain: string): Promise<boolean> {
 async function resetDictionary(): Promise<void> {
 	await chrome.storage.local.set({ [languageKey('userDictionary')]: null });
 
-	initializeLinter(await getDialect());
+	await initializeLinter(await getDialect());
 }
 
 /** Add words to the persistent user dictionary. */
