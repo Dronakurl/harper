@@ -1,0 +1,99 @@
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import type { BrowserContext, Page } from '@playwright/test';
+import { expect, test } from './fixtures';
+import { getBackground, getExtensionId, getTextarea } from './testUtils';
+
+// A real language plugin, e.g. harper-sk's `harper-sk.wasm`.
+const PLUGIN =
+	process.env.HARPER_TEST_LANGUAGE_PLUGIN ??
+	path.join(import.meta.dirname, 'plugin-fixtures/harper-sk.wasm');
+const TEST_PAGE_URL = 'http://localhost:8081/simple_textarea.html';
+
+async function storedLanguage(context: BrowserContext): Promise<string> {
+	const background = await getBackground(context);
+	return background.evaluate(
+		async () => (await chrome.storage.local.get({ language: 'en' })).language,
+	);
+}
+
+/** Install the plugin from the options page; it becomes the language to check. */
+async function installPlugin(context: BrowserContext): Promise<{ options: Page; id: string }> {
+	const options = await context.newPage();
+	await options.goto(`chrome-extension://${await getExtensionId(context)}/options.html`);
+	await options.setInputFiles('#language-plugin-file', PLUGIN);
+	await expect.poll(() => storedLanguage(context), { timeout: 120_000 }).not.toBe('en');
+	return { options, id: await storedLanguage(context) };
+}
+
+/** Switch the language the way the options page and the shortcut do, and wait until it is stored. */
+async function chooseLanguage(context: BrowserContext, options: Page, language: string) {
+	await options.evaluate(
+		(language) =>
+			// The first message from a freshly opened options page may lose its reply; the poll checks.
+			chrome.runtime
+				.sendMessage({ kind: 'setLanguage', language })
+				.catch(() => {}),
+		language,
+	);
+	await expect.poll(() => storedLanguage(context), { timeout: 60_000 }).toBe(language);
+}
+
+test('No language label with English only.', async ({ page }) => {
+	await page.goto(TEST_PAGE_URL);
+	await getTextarea(page).click();
+	await page.waitForTimeout(1000);
+	await expect(page.locator('harper-language-badge')).toHaveCount(0);
+});
+
+test.describe('language label next to the field', () => {
+	test.skip(({ browserName }) => browserName === 'firefox', 'Uses the background service worker.');
+	test.skip(!existsSync(PLUGIN), `no language plugin at ${PLUGIN}`);
+	test.setTimeout(240_000);
+
+	test('shows the active language and follows a switch', async ({ context, page }) => {
+		const { options, id } = await installPlugin(context);
+
+		await page.bringToFront();
+		await page.goto(TEST_PAGE_URL);
+		const editor = getTextarea(page);
+		await editor.click();
+
+		const badge = page.locator('harper-language-badge');
+		await expect(badge).toHaveAttribute('data-language', id.toUpperCase(), { timeout: 15000 });
+
+		const editorBox = (await editor.boundingBox())!;
+		const badgeBox = (await badge.boundingBox())!;
+		expect(badgeBox.width).toBeGreaterThan(0);
+		expect(badgeBox.y).toBeGreaterThanOrEqual(editorBox.y);
+		expect(badgeBox.y + badgeBox.height).toBeLessThanOrEqual(editorBox.y + editorBox.height);
+		expect(badgeBox.x + badgeBox.width).toBeLessThanOrEqual(editorBox.x + editorBox.width);
+		expect(badgeBox.x + badgeBox.width).toBeGreaterThan(editorBox.x + editorBox.width - 10);
+
+		// The field keeps focus while the language changes, as with the keyboard shortcut.
+		await chooseLanguage(context, options, 'en');
+		await expect(badge).toHaveAttribute('data-language', 'EN', { timeout: 15000 });
+		await chooseLanguage(context, options, id);
+		await expect(badge).toHaveAttribute('data-language', id.toUpperCase(), { timeout: 15000 });
+
+		await editor.blur();
+		await expect(badge).toHaveCount(0);
+	});
+
+	test('hides the language when the option is off', async ({ context, page }) => {
+		const { options } = await installPlugin(context);
+		await options.close();
+
+		const background = await getBackground(context);
+		await background.evaluate(() => chrome.storage.local.set({ showLanguageBadge: false }));
+
+		await page.bringToFront();
+		await page.goto(TEST_PAGE_URL);
+		await getTextarea(page).click();
+		await page.waitForTimeout(1000);
+		await expect(page.locator('harper-language-badge')).toHaveCount(0);
+
+		await background.evaluate(() => chrome.storage.local.set({ showLanguageBadge: true }));
+		await expect(page.locator('harper-language-badge')).toHaveCount(1, { timeout: 15000 });
+	});
+});
