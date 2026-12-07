@@ -117,6 +117,15 @@ async function changeLanguage(next: string) {
 	}
 }
 
+// The language can also change elsewhere: the keyboard shortcut, or another options page.
+chrome.storage.onChanged.addListener((changes, areaName) => {
+	if (areaName !== 'local' || changes.language == null || languageBusy) return;
+	const next = changes.language.newValue;
+	if (typeof next !== 'string' || next === language) return;
+	language = next;
+	reloadRules().catch((e) => console.error('Failed to reload rules:', e));
+});
+
 async function addLanguage(e: Event) {
 	const input = e.target as HTMLInputElement;
 	const file = input.files?.[0];
