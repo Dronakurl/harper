@@ -80,6 +80,18 @@ test.describe('language label next to the field', () => {
 		await expect(badge).toHaveCount(0);
 	});
 
+	test('shows the active language on the toolbar button', async ({ context }) => {
+		const background = await getBackground(context);
+		const badgeText = () => background.evaluate(() => chrome.action.getBadgeText({}));
+		await expect.poll(badgeText, { timeout: 60_000 }).toBe('');
+
+		const { options, id } = await installPlugin(context);
+		await expect.poll(badgeText, { timeout: 15000 }).toBe(id.toUpperCase());
+		await chooseLanguage(context, options, 'en');
+		await expect.poll(badgeText, { timeout: 15000 }).toBe('EN');
+		expect(await background.evaluate(() => chrome.action.getTitle({}))).toBe('Harper: English');
+	});
+
 	test('adds no label to a document that is edited as a whole', async ({ context, page }) => {
 		const { options } = await installPlugin(context);
 		await options.close();
