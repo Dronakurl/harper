@@ -1,6 +1,6 @@
 import {
 	createBinaryModuleFromUrl,
-	type Dialect,
+	Dialect,
 	type LintConfig,
 	type Linter,
 	LocalLinter,
@@ -834,6 +834,16 @@ async function getDialect(): Promise<Dialect> {
 
 	// If user hasn't set a dialect, try to detect from browser language
 	if (resp.dialect === undefined) {
+		return detectBrowserDialect();
+	}
+
+	// Builds that listed whole languages as dialects stored values this build no longer knows
+	// (Slovak was 12), and `Linter.new` throws on them. Drop such a value and start over.
+	if (typeof Dialect[resp.dialect] !== 'string') {
+		console.warn(
+			`Harper: ignoring the stored dialect ${resp.dialect}, which this build does not know.`,
+		);
+		await chrome.storage.local.remove('dialect');
 		return detectBrowserDialect();
 	}
 
