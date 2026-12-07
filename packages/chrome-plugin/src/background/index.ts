@@ -1,6 +1,6 @@
 import {
 	createBinaryModuleFromUrl,
-	type Dialect,
+	Dialect,
 	type LintConfig,
 	type Linter,
 	LocalLinter,
@@ -452,14 +452,25 @@ async function handleGetLanguage(): Promise<GetLanguageResponse> {
 }
 
 async function handleSetLanguage(req: SetLanguageRequest): Promise<UnitResponse> {
-	await ensureLinterReady();
-	await setLanguage(req.language);
+	// Lint requests wait on `linterReady`, so none of them reaches the old linter mid-switch.
+	const switched = linterReady.then(() => setLanguage(req.language));
+	linterReady = switched.catch((err) => console.error('Failed to switch language:', err));
+	await switched;
 
 	return createUnitResponse();
 }
 
 async function handleSetDialect(req: SetDialectRequest): Promise<UnitResponse> {
-	await setDialect(req.dialect);
+	// Every options page sends its dialect when it opens. Rebuilding the linter outside the
+	// `linterReady` chain could run alongside a language switch, and the two builds then dispose
+	// each other's linter; an unchanged dialect needs no rebuild at all.
+	const changed = linterReady.then(async () => {
+		if (req.dialect !== (await getDialect())) {
+			await setDialect(req.dialect);
+		}
+	});
+	linterReady = changed.catch((err) => console.error('Failed to set dialect:', err));
+	await changed;
 
 	return createUnitResponse();
 }
@@ -626,9 +637,21 @@ async function handleGetLintDescriptions(
 }
 
 async function handleSetUserDictionary(req: SetUserDictionaryRequest): Promise<UnitResponse> {
-	await ensureLinterReady();
-	await resetDictionary();
-	await addToDictionary(req.words);
+	// Every options page sends the dictionary when it opens. Resetting it rebuilds the linter, so it
+	// waits its turn in `linterReady` (a language switch may be under way) and is skipped when the
+	// words are the same.
+	const changed = linterReady.then(async () => {
+		// The options page sends the words sorted.
+		const stored = (await getUserDictionary()).toSorted();
+		const words = req.words.toSorted();
+		const same = stored.length === words.length && stored.every((w, i) => w === words[i]);
+		if (!same) {
+			await resetDictionary();
+			await addToDictionary(req.words);
+		}
+	});
+	linterReady = changed.catch((err) => console.error('Failed to set the user dictionary:', err));
+	await changed;
 
 	return createUnitResponse();
 }
@@ -837,6 +860,16 @@ async function getDialect(): Promise<Dialect> {
 		return detectBrowserDialect();
 	}
 
+	// Builds that listed whole languages as dialects stored values this build no longer knows
+	// (Slovak was 12), and `Linter.new` throws on them. Drop such a value and start over.
+	if (typeof Dialect[resp.dialect] !== 'string') {
+		console.warn(
+			`Harper: ignoring the stored dialect ${resp.dialect}, which this build does not know.`,
+		);
+		await chrome.storage.local.remove('dialect');
+		return detectBrowserDialect();
+	}
+
 	return resp.dialect;
 }
 
@@ -912,11 +945,16 @@ async function getLanguage(): Promise<string> {
 	return typeof resp.language === 'string' ? resp.language : 'en';
 }
 
+/**
+ * Switch the linter first and store the language after, so content scripts that re-lint on the
+ * storage change get lints in the new language. Call it from within the `linterReady` chain.
+ */
 async function setLanguage(next: string): Promise<void> {
 	linterHasPersistedState = true;
-	await chrome.storage.local.set({ language: next });
 	language = next;
 	await initializeLinter(await getDialect());
+	// `initializeLinter` falls back to English when the plugin is missing.
+	await chrome.storage.local.set({ language });
 }
 
 async function setDialect(dialect: Dialect) {
@@ -1054,7 +1092,7 @@ async function isDomainSet(domain: string): Promise<boolean> {
 async function resetDictionary(): Promise<void> {
 	await chrome.storage.local.set({ [languageKey('userDictionary')]: null });
 
-	initializeLinter(await getDialect());
+	await initializeLinter(await getDialect());
 }
 
 /** Add words to the persistent user dictionary. */

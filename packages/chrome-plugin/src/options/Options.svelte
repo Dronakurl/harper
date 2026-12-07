@@ -90,12 +90,17 @@ let installedLanguages: InstalledPlugin[] = $state([]);
 let languageBusy = $state(false);
 let languageError = $state('');
 
+let rulesRequest = 0;
+
 async function reloadRules() {
+	// Language switches can overlap; only the rules asked for last are shown.
+	const request = ++rulesRequest;
 	const [nextLintConfig, nextStructuredConfig, nextLintDescriptions] = await Promise.all([
 		ProtocolClient.getLintConfig(),
 		ProtocolClient.getStructuredLintConfig(),
 		ProtocolClient.getLintDescriptions(),
 	]);
+	if (request !== rulesRequest) return;
 	lintConfig = nextLintConfig;
 	structuredLintConfig = nextStructuredConfig;
 	lintDescriptions = nextLintDescriptions;
@@ -116,6 +121,15 @@ async function changeLanguage(next: string) {
 		languageBusy = false;
 	}
 }
+
+// The language can also change elsewhere: the keyboard shortcut, or another options page.
+chrome.storage.onChanged.addListener((changes, areaName) => {
+	if (areaName !== 'local' || changes.language == null) return;
+	const next = changes.language.newValue;
+	if (typeof next !== 'string' || next === language) return;
+	language = next;
+	reloadRules().catch((e) => console.error('Failed to reload rules:', e));
+});
 
 async function addLanguage(e: Event) {
 	const input = e.target as HTMLInputElement;
