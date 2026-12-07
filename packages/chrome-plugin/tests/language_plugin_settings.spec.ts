@@ -1,0 +1,87 @@
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import type { BrowserContext, Page } from '@playwright/test';
+import { expect, test } from './fixtures';
+import {
+	getBackground,
+	getExtensionId,
+	getHarperHighlights,
+	getTextarea,
+	replaceEditorContent,
+} from './testUtils';
+
+// A real language plugin whose checks differ from English, e.g. harper-sk's `harper-sk.wasm`.
+const PLUGIN =
+	process.env.HARPER_TEST_LANGUAGE_PLUGIN ??
+	path.join(import.meta.dirname, 'plugin-fixtures/harper-sk.wasm');
+const TEST_PAGE_URL = 'http://localhost:8081/simple_textarea.html';
+// Correct Slovak: English flags these words, Slovak does not.
+const SLOVAK_TEXT = 'Toto je krátka slovenská veta.';
+
+async function storedLanguage(context: BrowserContext): Promise<string> {
+	const background = await getBackground(context);
+	return background.evaluate(
+		async () => (await chrome.storage.local.get({ language: 'en' })).language,
+	);
+}
+
+/** Switch the language the way the options page does, and wait until the switch is stored. */
+async function chooseLanguage(context: BrowserContext, options: Page, language: string) {
+	await options.evaluate(
+		(language) =>
+			// The first message from a freshly opened options page may lose its reply; the poll checks.
+			chrome.runtime
+				.sendMessage({ kind: 'setLanguage', language })
+				.catch(() => {}),
+		language,
+	);
+	await expect.poll(() => storedLanguage(context), { timeout: 60_000 }).toBe(language);
+}
+
+test.describe('language plugin settings reach open pages', () => {
+	test.skip(({ browserName }) => browserName === 'firefox', 'Uses the background service worker.');
+	test.skip(!existsSync(PLUGIN), `no language plugin at ${PLUGIN}`);
+	test.setTimeout(240_000);
+
+	test('switching the language re-checks unchanged text', async ({ context, page }) => {
+		const options = await context.newPage();
+		await options.goto(`chrome-extension://${await getExtensionId(context)}/options.html`);
+		await options.setInputFiles('#language-plugin-file', PLUGIN);
+		const pluginId = await expect
+			.poll(() => storedLanguage(context), { timeout: 120_000 })
+			.not.toBe('en')
+			.then(() => storedLanguage(context));
+		await chooseLanguage(context, options, 'en');
+
+		await page.bringToFront();
+		await page.goto(TEST_PAGE_URL);
+		await replaceEditorContent(getTextarea(page), SLOVAK_TEXT);
+		await expect(getHarperHighlights(page).first()).toBeVisible({ timeout: 15000 });
+
+		await chooseLanguage(context, options, pluginId);
+		await options.close();
+
+		await expect(getHarperHighlights(page)).toHaveCount(0, { timeout: 15000 });
+	});
+
+	test('a stored dialect this build does not know is dropped', async ({ context, page }) => {
+		const background = await getBackground(context);
+		// Builds that listed whole languages as dialects stored Slovak as 12.
+		await background.evaluate(() => chrome.storage.local.set({ dialect: 12 }));
+		// Rebuilds the linter with the stored dialect, as a browser start does.
+		const options = await context.newPage();
+		await options.goto(`chrome-extension://${await getExtensionId(context)}/options.html`);
+		await options.evaluate(() =>
+			chrome.runtime.sendMessage({ kind: 'setLanguage', language: 'en' }).catch(() => {}),
+		);
+		await options.close();
+
+		await page.goto(TEST_PAGE_URL);
+		await replaceEditorContent(getTextarea(page), 'This is an test');
+		await expect(getHarperHighlights(page)).toHaveCount(1, { timeout: 15000 });
+		const dialect = await background.evaluate(
+			async () => (await chrome.storage.local.get('dialect')).dialect,
+		);
+		expect(dialect).not.toBe(12);
+	});
+});

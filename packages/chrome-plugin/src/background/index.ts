@@ -452,8 +452,10 @@ async function handleGetLanguage(): Promise<GetLanguageResponse> {
 }
 
 async function handleSetLanguage(req: SetLanguageRequest): Promise<UnitResponse> {
-	await ensureLinterReady();
-	await setLanguage(req.language);
+	// Lint requests wait on `linterReady`, so none of them reaches the old linter mid-switch.
+	const switched = linterReady.then(() => setLanguage(req.language));
+	linterReady = switched.catch((err) => console.error('Failed to switch language:', err));
+	await switched;
 
 	return createUnitResponse();
 }
@@ -922,11 +924,16 @@ async function getLanguage(): Promise<string> {
 	return typeof resp.language === 'string' ? resp.language : 'en';
 }
 
+/**
+ * Switch the linter first and store the language after, so content scripts that re-lint on the
+ * storage change get lints in the new language. Call it from within the `linterReady` chain.
+ */
 async function setLanguage(next: string): Promise<void> {
 	linterHasPersistedState = true;
-	await chrome.storage.local.set({ language: next });
 	language = next;
 	await initializeLinter(await getDialect());
+	// `initializeLinter` falls back to English when the plugin is missing.
+	await chrome.storage.local.set({ language });
 }
 
 async function setDialect(dialect: Dialect) {

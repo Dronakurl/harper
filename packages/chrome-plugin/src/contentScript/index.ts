@@ -49,15 +49,21 @@ const LINT_SETTING_KEYS = [
 	'dialect',
 	'ignoredLints',
 	'isolateEnglish',
+	'language',
 	'lintConfig',
 	'userDictionary',
 	'weirpacks',
 ];
 
+/** A language plugin keeps its own copy of some settings under `<name>:<language>`. */
+function isLintSettingKey(key: string): boolean {
+	return LINT_SETTING_KEYS.includes(key.split(':')[0]);
+}
+
 // Settings are usually changed on the options page, which clears its own lint cache, not this one.
 // Without this, unchanged text here would keep its old lints until the cache entry expires.
 chrome.storage.onChanged.addListener((changes, areaName) => {
-	if (areaName === 'local' && LINT_SETTING_KEYS.some((key) => key in changes)) {
+	if (areaName === 'local' && Object.keys(changes).some(isLintSettingKey)) {
 		ProtocolClient.clearLintCache();
 		fw.update();
 	}
