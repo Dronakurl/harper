@@ -499,7 +499,7 @@ async function handleSetDelay(req: SetDelayRequest): Promise<UnitResponse> {
 	return createUnitResponse();
 }
 
-/** Reset ignored suggestions globally and acknowledge only after the reset is saved. */
+/** Reset the current language's ignored suggestions and acknowledge only after the reset is saved. */
 async function handleClearIgnoredLints(): Promise<ClearIgnoredLintsResponse> {
 	try {
 		await ensureLinterReady();
@@ -835,21 +835,60 @@ async function getLintConfig(): Promise<LintConfig> {
 	return JSON.parse(resp[key]);
 }
 
-/** Update the linter's ignored suggestions and save them to permanent storage. */
+/**
+ * Update the linter's ignored suggestions and save them to permanent storage.
+ *
+ * Each language keeps its own list: the English linter and a language plugin hash suggestions
+ * differently and store the hashes in different formats.
+ */
 async function setIgnoredLints(state: string): Promise<void> {
 	await linter.importIgnoredLints(state);
 	linterHasPersistedState = true;
 
 	const json = await linter.exportIgnoredLints();
 
-	await chrome.storage.local.set({ ignoredLints: json });
+	await chrome.storage.local.set({ [languageKey('ignoredLints')]: json });
 }
 
 /** Get the ignored lint state from permanent storage. */
 async function getIgnoredLints(): Promise<string> {
-	const state = await linter.exportIgnoredLints();
-	const resp = await chrome.storage.local.get({ ignoredLints: state });
-	return resp.ignoredLints;
+	const key = languageKey('ignoredLints');
+	const resp = await chrome.storage.local.get([key, 'ignoredLints']);
+	if (typeof resp[key] === 'string') return resp[key];
+
+	// Builds before per-language lists kept a plugin's list under the plain key. Such a list is a
+	// JSON array; the English list is an object. Take it over for this plugin language.
+	if (language !== 'en' && isPluginIgnoredLints(resp.ignoredLints)) {
+		await chrome.storage.local.set({ [key]: resp.ignoredLints });
+		return resp.ignoredLints;
+	}
+
+	return linter.exportIgnoredLints();
+}
+
+function isPluginIgnoredLints(json: unknown): json is string {
+	if (typeof json !== 'string') return false;
+	try {
+		return Array.isArray(JSON.parse(json));
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Load the stored ignored suggestions into the linter. A list the linter cannot read (left by an
+ * older build) is skipped, so it cannot stop the linter, or a language switch, from coming up.
+ */
+async function loadIgnoredLints(): Promise<void> {
+	const stored = await getIgnoredLints();
+	try {
+		await linter.importIgnoredLints(stored);
+	} catch (err) {
+		console.warn(
+			`Harper: skipping stored ignored suggestions the '${language}' linter cannot read:`,
+			err,
+		);
+	}
 }
 
 async function getDialect(): Promise<Dialect> {
@@ -925,7 +964,7 @@ async function initializeLinter(dialect: Dialect) {
 	}
 
 	await Promise.all([
-		getIgnoredLints().then((i) => linter.importIgnoredLints(i)),
+		loadIgnoredLints(),
 		getUserDictionary().then((u) => linter.importWords(u)),
 		getLintConfig().then((c) => linter.setLintConfig(c)),
 		// Weirpacks are Weir rules for English.
