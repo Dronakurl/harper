@@ -3,6 +3,7 @@ import { Button, Card, Input, Select, Textarea } from 'components';
 import {
 	Dialect,
 	type LintConfig,
+	type PluginDialectInfo,
 	PluginLinter,
 	type StructuredLintConfig,
 	type StructuredLintSetting,
@@ -95,6 +96,30 @@ let fileInputRef: HTMLInputElement | undefined = $state();
 let statusMessage = $state('');
 let language = $state('en');
 let installedLanguages: InstalledPlugin[] = $state([]);
+/** The dialects of the language plugin being checked; English dialects are `dialect`. */
+let pluginDialects: PluginDialectInfo[] = $state([]);
+let pluginDialect: string | null = $state(null);
+let languageName = $derived(
+	language === 'en'
+		? 'English'
+		: (installedLanguages.find((plugin) => plugin.id === language)?.name ?? language),
+);
+
+function applyLanguageState(state: Awaited<ReturnType<typeof ProtocolClient.getLanguage>>) {
+	language = state.language;
+	installedLanguages = state.installed;
+	pluginDialects = state.dialects;
+	pluginDialect = state.dialect;
+}
+
+async function changePluginDialect(next: string) {
+	try {
+		await ProtocolClient.setPluginDialect(next);
+	} catch (e) {
+		console.error('Failed to set the dialect:', e);
+	}
+	applyLanguageState(await ProtocolClient.getLanguage());
+}
 let languageBusy = $state(false);
 let showLanguageBadge = $state(true);
 
@@ -128,9 +153,7 @@ async function changeLanguage(next: string) {
 	languageError = '';
 	try {
 		await ProtocolClient.setLanguage(next);
-		const state = await ProtocolClient.getLanguage();
-		language = state.language;
-		installedLanguages = state.installed;
+		applyLanguageState(await ProtocolClient.getLanguage());
 		await reloadRules();
 	} catch (e) {
 		languageError = e instanceof Error ? e.message : String(e);
@@ -146,6 +169,9 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
 	if (typeof next !== 'string' || next === language) return;
 	language = next;
 	reloadRules().catch((e) => console.error('Failed to reload rules:', e));
+	ProtocolClient.getLanguage()
+		.then(applyLanguageState)
+		.catch((e) => console.error('Failed to reload the language:', e));
 });
 
 async function addLanguage(e: Event) {
@@ -180,9 +206,7 @@ async function deleteLanguage(id: string) {
 			await ProtocolClient.setLanguage(findBundledPlugin(id) == null ? 'en' : id);
 			await reloadRules();
 		}
-		const state = await ProtocolClient.getLanguage();
-		language = state.language;
-		installedLanguages = state.installed;
+		applyLanguageState(await ProtocolClient.getLanguage());
 	} finally {
 		languageBusy = false;
 	}
@@ -271,8 +295,7 @@ Promise.all([
 		buttonText = `${nextHotkey.modifiers.join('+')} + ${nextHotkey.key.toUpperCase()}`;
 		userDict = dictToString(nextUserDict.toSorted());
 		weirpacks = nextWeirpacks.toSorted((a, b) => b.installedAt.localeCompare(a.installedAt));
-		language = nextLanguage.language;
-		installedLanguages = nextLanguage.installed;
+		applyLanguageState(nextLanguage);
 
 		loaded = true;
 	},
@@ -806,12 +829,14 @@ async function removeWeirpack(id: string) {
             <h2 class="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-[#d1d5db]!">General</h2>
 
             <div class="divide-y divide-gray-100 dark:divide-slate-800/60">
-              <!-- English Dialect -->
+              <!-- Dialect of the language being checked -->
+              {#if language === 'en' || pluginDialects.length > 0}
               <div class="flex items-center justify-between gap-4 py-3.5">
                 <div class="flex flex-col">
-                  <h3 id="dialect-label" class="text-base font-semibold">English Dialect</h3>
-                  <p id="dialect-desc" class="text-xs text-gray-600 dark:text-[#d1d5db]!">Select target spelling and grammar rules.</p>
+                  <h3 id="dialect-label" class="text-base font-semibold">Selected Language's Dialect</h3>
+                  <p id="dialect-desc" class="text-xs text-gray-600 dark:text-[#d1d5db]!">Select target spelling and grammar rules for {languageName}.</p>
                 </div>
+                {#if language === 'en'}
                 <Select
                   size="sm"
                   class="h-9 w-48 shrink-0 outline-none! focus:border-primary! focus:ring-0! focus-visible:ring-2! focus-visible:ring-primary!"
@@ -824,9 +849,24 @@ async function removeWeirpack(id: string) {
                   <option value={Dialect.Canadian}>Canadian English</option>
                   <option value={Dialect.Indian}>Indian English</option>
                 </Select>
+                {:else}
+                <Select
+                  size="sm"
+                  class="h-9 w-48 shrink-0 outline-none! focus:border-primary! focus:ring-0! focus-visible:ring-2! focus-visible:ring-primary!"
+                  value={pluginDialect}
+                  on:change={(e) => changePluginDialect((e.detail.target as HTMLSelectElement).value)}
+              aria-labelledby="dialect-label" aria-describedby="dialect-desc"
+                >
+                  {#each pluginDialects as d (d.id)}
+                    <option value={d.id}>{d.name}</option>
+                  {/each}
+                </Select>
+                {/if}
               </div>
+              {/if}
 
-              <!-- Ignore Non-English Text -->
+              <!-- Ignore Non-English Text: only the English linter can tell what is not English -->
+              {#if language === 'en'}
               <div class="flex items-center justify-between gap-4 py-3.5">
                 <div class="flex flex-col">
                   <h3 id="isolate-label" class="text-base font-semibold">Ignore Non-English Text (Beta)</h3>
@@ -870,6 +910,7 @@ async function removeWeirpack(id: string) {
                   </div>
                 </div>
               </div>
+              {/if}
 
               <!-- Enable on New Sites by Default -->
               <div class="flex items-center justify-between gap-4 py-3.5">
@@ -1156,13 +1197,16 @@ async function removeWeirpack(id: string) {
                 <a href="https://writewithharper.com/docs/weir#Weirpacks" target="_blank" rel="noopener" class="text-primary hover:underline">
                   What is a Weirpack?
                 </a>
+                {#if language !== 'en'}
+                  <br />Weirpacks are rules for English and apply only when English is checked.
+                {/if}
               </p>
 
               <input
                 type="file"
                 accept=".weirpack,application/zip"
                 multiple
-                disabled={weirpackBusy}
+                disabled={weirpackBusy || language !== 'en'}
                 bind:this={fileInputRef}
                 onchange={handleWeirpackUpload}
                 class="hidden"
@@ -1171,7 +1215,7 @@ async function removeWeirpack(id: string) {
               <Button
                 size="sm"
                 class="h-9 w-48 shrink-0 cursor-pointer text-xs font-semibold bg-primary! text-black! hover:bg-primary/85! outline-none! focus:outline-none! focus:ring-0! focus-visible:ring-2! focus-visible:ring-primary!"
-                disabled={weirpackBusy}
+                disabled={weirpackBusy || language !== 'en'}
                 on:click={() => fileInputRef?.click()}
               >
                 {weirpackBusy ? 'Uploading...' : 'Browse Weirpacks'}
