@@ -14,6 +14,7 @@ import {
 	ActivationKey,
 	type AddToUserDictionaryRequest,
 	type AddWeirpackRequest,
+	type ClearIgnoredLintsRequest,
 	type ClearIgnoredLintsResponse,
 	createUnitResponse,
 	type GetActivationKeyResponse,
@@ -302,7 +303,7 @@ function handleRequest(message: Request, sender?: chrome.runtime.MessageSender):
 		case 'addToUserDictionary':
 			return handleAddToUserDictionary(message);
 		case 'clearIgnoredLints':
-			return handleClearIgnoredLints();
+			return handleClearIgnoredLints(message);
 		case 'ignoreLint':
 			return handleIgnoreLint(message);
 		case 'setDefaultStatus':
@@ -499,12 +500,25 @@ async function handleSetDelay(req: SetDelayRequest): Promise<UnitResponse> {
 	return createUnitResponse();
 }
 
-/** Reset the current language's ignored suggestions and acknowledge only after the reset is saved. */
-async function handleClearIgnoredLints(): Promise<ClearIgnoredLintsResponse> {
+/**
+ * Reset the ignored suggestions of the current language, or of every language, and acknowledge
+ * only after the reset is saved.
+ */
+async function handleClearIgnoredLints(
+	req: ClearIgnoredLintsRequest,
+): Promise<ClearIgnoredLintsResponse> {
 	try {
 		await ensureLinterReady();
 		await linter.clearIgnoredLints();
 		await setIgnoredLints(await linter.exportIgnoredLints());
+		if (req.allLanguages) {
+			const current = languageKey('ignoredLints');
+			const all = await chrome.storage.local.get();
+			const others = Object.keys(all).filter(
+				(key) => (key === 'ignoredLints' || key.startsWith('ignoredLints:')) && key !== current,
+			);
+			await chrome.storage.local.remove(others);
+		}
 		return { kind: 'clearIgnoredLints', success: true };
 	} catch (error) {
 		console.error('Failed to clear ignored suggestions:', error);

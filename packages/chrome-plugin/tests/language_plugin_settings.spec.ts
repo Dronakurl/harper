@@ -101,6 +101,46 @@ test.describe('language plugin settings reach open pages', () => {
 		await options.close();
 	});
 
+	test('the options clear ignored suggestions of the current language or of all languages', async ({
+		context,
+	}) => {
+		const options = await context.newPage();
+		await options.goto(`chrome-extension://${await getExtensionId(context)}/options.html`);
+		await options.setInputFiles('#language-plugin-file', PLUGIN);
+		const pluginId = await expect
+			.poll(() => storedLanguage(context), { timeout: 120_000 })
+			.not.toBe('en')
+			.then(() => storedLanguage(context));
+
+		const background = await getBackground(context);
+		const stored = () =>
+			background.evaluate(async (pluginId) => {
+				const all = await chrome.storage.local.get(['ignoredLints', `ignoredLints:${pluginId}`]);
+				return [all.ignoredLints, all[`ignoredLints:${pluginId}`]];
+			}, pluginId);
+		const english = '{"context_hashes":[12345]}';
+		const seed = () =>
+			background.evaluate(
+				({ english, pluginId }) =>
+					chrome.storage.local.set({
+						ignoredLints: english,
+						[`ignoredLints:${pluginId}`]: '["abc"]',
+					}),
+				{ english, pluginId },
+			);
+		options.on('dialog', (dialog) => dialog.accept());
+		await options.reload();
+
+		await seed();
+		await options.getByRole('button', { name: /^Clear for (?!all)/ }).click();
+		await expect.poll(stored).toEqual([english, '[]']);
+
+		await seed();
+		await options.getByRole('button', { name: 'Clear for all languages' }).click();
+		await expect.poll(stored).toEqual([undefined, '[]']);
+		await options.close();
+	});
+
 	test('a stored dialect this build does not know is dropped', async ({ context, page }) => {
 		const background = await getBackground(context);
 		// Builds that listed whole languages as dialects stored Slovak as 12.
