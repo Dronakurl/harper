@@ -80,6 +80,35 @@ test.describe('language label next to the field', () => {
 		await expect(badge).toHaveCount(0);
 	});
 
+	test('writes nothing to the page while nothing changes', async ({ context, page }) => {
+		const { options } = await installPlugin(context);
+		await options.close();
+
+		await page.bringToFront();
+		await page.goto(TEST_PAGE_URL);
+		const editor = getTextarea(page);
+		await editor.click();
+		await expect(page.locator('harper-language-badge')).toHaveCount(1, { timeout: 15000 });
+		await page.waitForTimeout(500);
+
+		// Like a password manager that fills a form again whenever the page changes: each change
+		// to the label would make it send more input events, and the two would loop.
+		const mutations = await editor.evaluate(async (field) => {
+			let count = 0;
+			const observer = new MutationObserver((records) => {
+				count += records.filter((r) => r.target.nodeName === 'HARPER-LANGUAGE-BADGE').length;
+			});
+			observer.observe(document, { subtree: true, attributes: true, childList: true });
+			for (let i = 0; i < 20; i++) {
+				field.dispatchEvent(new Event('input', { bubbles: true }));
+				await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 20)));
+			}
+			observer.disconnect();
+			return count;
+		});
+		expect(mutations).toBe(0);
+	});
+
 	test('shows the active language on the toolbar button', async ({ context }) => {
 		const background = await getBackground(context);
 		const badgeText = () => background.evaluate(() => chrome.action.getBadgeText({}));

@@ -117,9 +117,19 @@ function render(): void {
 		create();
 	}
 
-	host!.setAttribute('data-language', language.code);
-	box!.textContent = language.code;
-	box!.title = `Harper: ${language.label}`;
+	// Write only what changed: setting a value to itself still records a DOM mutation, and a
+	// script that fills a form again on every page change (a password manager) would then loop
+	// with the input events it sends.
+	if (host!.getAttribute('data-language') !== language.code) {
+		host!.setAttribute('data-language', language.code);
+	}
+	if (box!.textContent !== language.code) {
+		box!.textContent = language.code;
+	}
+	const title = `Harper: ${language.label}`;
+	if (box!.title !== title) {
+		box!.title = title;
+	}
 
 	// The field's corner, kept inside the viewport for fields larger than the window.
 	const rect = target.getBoundingClientRect();
@@ -127,9 +137,15 @@ function render(): void {
 	const right = Math.min(rect.right, document.documentElement.clientWidth) - MARGIN;
 	const visible = rect.bottom > top && rect.right > 0 && rect.top < window.innerHeight;
 
-	host!.style.display = visible ? 'block' : 'none';
-	host!.style.top = `${top}px`;
-	host!.style.left = `${right - host!.offsetWidth}px`;
+	setStyle(host!, 'display', visible ? 'block' : 'none');
+	setStyle(host!, 'top', `${top}px`);
+	setStyle(host!, 'left', `${right - host!.offsetWidth}px`);
+}
+
+function setStyle(element: HTMLElement, property: 'display' | 'top' | 'left', value: string): void {
+	if (element.style[property] !== value) {
+		element.style[property] = value;
+	}
 }
 
 /**
