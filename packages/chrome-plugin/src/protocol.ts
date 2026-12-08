@@ -57,6 +57,7 @@ export type Response =
 	| GetConfigResponse
 	| GetStructuredConfigResponse
 	| UnitResponse
+	| AddWeirpackResponse
 	| ClearIgnoredLintsResponse
 	| GetLintDescriptionsResponse
 	| GetDialectResponse
@@ -427,6 +428,12 @@ export type AddWeirpackRequest = {
 	kind: 'addWeirpack';
 	filename: string;
 	bytes: number[];
+};
+
+export type AddWeirpackResponse = {
+	kind: 'addWeirpack';
+	/** Why the Weirpack was not added; `null` when it was. */
+	error: string | null;
 };
 
 export type RemoveWeirpackRequest = {

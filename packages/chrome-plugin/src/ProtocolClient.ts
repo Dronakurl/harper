@@ -281,11 +281,14 @@ export default class ProtocolClient {
 
 	public static async addWeirpack(filename: string, bytes: Uint8Array): Promise<void> {
 		this.lintCache.clear();
-		await chrome.runtime.sendMessage({
+		const response = await chrome.runtime.sendMessage({
 			kind: 'addWeirpack',
 			filename,
 			bytes: Array.from(bytes),
 		});
+		if (response?.error) {
+			throw new Error(response.error);
+		}
 	}
 
 	public static async removeWeirpack(id: string): Promise<void> {

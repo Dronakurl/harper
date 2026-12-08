@@ -799,8 +799,26 @@ async function handleGetWeirpacks(): Promise<GetWeirpacksResponse> {
 	return { kind: 'getWeirpacks', weirpacks };
 }
 
-async function handleAddWeirpack(req: AddWeirpackRequest): Promise<UnitResponse> {
+/**
+ * Reports a failure in the response: a thrown error would leave the message unanswered, and the
+ * options page would see only that the message channel closed.
+ */
+async function handleAddWeirpack(
+	req: AddWeirpackRequest,
+): Promise<{ kind: 'addWeirpack'; error: string | null }> {
+	try {
+		await addWeirpack(req);
+		return { kind: 'addWeirpack', error: null };
+	} catch (e) {
+		return { kind: 'addWeirpack', error: e instanceof Error ? e.message : String(e) };
+	}
+}
+
+async function addWeirpack(req: AddWeirpackRequest): Promise<void> {
 	await ensureLinterReady();
+	if (language !== 'en') {
+		throw new Error('Weirpacks are rules for English. Switch the language to English to add one.');
+	}
 	const bytes = Uint8Array.from(req.bytes);
 	const failures = await linter.loadWeirpackFromBytes(bytes);
 	if (failures !== undefined) {
@@ -831,8 +849,6 @@ async function handleAddWeirpack(req: AddWeirpackRequest): Promise<UnitResponse>
 		bytesBase64: bytesToBase64(bytes),
 	});
 	await setStoredWeirpacks(current);
-
-	return createUnitResponse();
 }
 
 async function handleRemoveWeirpack(req: RemoveWeirpackRequest): Promise<UnitResponse> {

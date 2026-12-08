@@ -9,6 +9,22 @@ const PLUGIN =
 	process.env.HARPER_TEST_LANGUAGE_PLUGIN ??
 	path.join(import.meta.dirname, 'plugin-fixtures/harper-sk.wasm');
 
+// A Weirpack whose own tests fail (the same as WEIRPACK_FAIL_BASE64 in harper.js's Linter.test.ts).
+const FAILING_WEIRPACK = Array.from(
+	Buffer.from(
+		'UEsDBBQAAAAIABtOLVw9tWbJYgAAAH0AAAANAAAAbWFuaWZlc3QuanNvbi3LMQ9AMBCG4d2vuHSWhtVmNNgk5qYOF01J7zCI/07V+H1P3isDUGaXeQ2qAtUhC9Rp5pEODEyrj1boQpfpHZBtoE1++aoeKWzGLnCSzDAacuQnkJdYp8qRRc8Yi7bpVHY/UEsDBBQAAAAIABtOLVylaCfNfgAAALkAAAAVAAAAV2VpcnBhY2tUZXN0UnVsZS53ZWlyTY5RDsIwDEP/e4oo/3AHDsAnB+g6b0Rr06rJxI7PYICQf6z4WTG21qlEURqi7gohw6nALM4gvhnI76AHpLeYFupoOSYUqJ/5zY6w1KW5VCW+/JFrBk21k8NcdP7gi+hIfBVLyDkq6mpHMCDV/S/xMeQ0yYaRQ3jVv0f+mfAEUEsBAhQDFAAAAAgAG04tXD21ZsliAAAAfQAAAA0AAAAAAAAAAAAAAIABAAAAAG1hbmlmZXN0Lmpzb25QSwECFAMUAAAACAAbTi1cpWgnzX4AAAC5AAAAFQAAAAAAAAAAAAAAgAGNAAAAV2VpcnBhY2tUZXN0UnVsZS53ZWlyUEsFBgAAAAACAAIAfgAAAD4BAAAAAA==',
+		'base64',
+	),
+);
+
+async function addWeirpack(options: Page): Promise<{ error: string | null }> {
+	return options.evaluate(
+		(bytes) =>
+			chrome.runtime.sendMessage({ kind: 'addWeirpack', filename: 'test.weirpack', bytes }),
+		FAILING_WEIRPACK,
+	);
+}
+
 async function storedLanguage(context: BrowserContext): Promise<string> {
 	const background = await getBackground(context);
 	return background.evaluate(
@@ -49,6 +65,13 @@ test.describe('the General settings follow the language being checked', () => {
 		await expect(dialectSelect).toHaveValue(state.dialect);
 		await expect(isolate).toHaveCount(0);
 
+		// Weirpacks are English rules: the section says so and takes none.
+		const weirpackNote = options.getByText('Weirpacks are rules for English');
+		const browseWeirpacks = options.getByRole('button', { name: 'Browse Weirpacks' });
+		await expect(weirpackNote).toBeVisible();
+		await expect(browseWeirpacks).toBeDisabled();
+		expect((await addWeirpack(options)).error).toContain('rules for English');
+
 		// The dialect is kept for the language, and a dialect the plugin lacks is refused.
 		await options.evaluate(
 			(dialect) => chrome.runtime.sendMessage({ kind: 'setPluginDialect', dialect }),
@@ -74,5 +97,9 @@ test.describe('the General settings follow the language being checked', () => {
 		await expect(dialectSelect.locator('option').first()).toHaveText('American English');
 		await expect(isolate).toBeVisible();
 		expect((await languageState(options)).dialects).toEqual([]);
+		await expect(weirpackNote).toHaveCount(0);
+		await expect(browseWeirpacks).toBeEnabled();
+		// A failure comes back as a message, not as a closed message channel.
+		expect((await addWeirpack(options)).error).toContain('failing tests');
 	});
 });

@@ -1104,13 +1104,16 @@ async function removeWeirpack(id: string) {
                 <a href="https://writewithharper.com/docs/weir#Weirpacks" target="_blank" rel="noopener" class="text-primary hover:underline">
                   What is a Weirpack?
                 </a>
+                {#if language !== 'en'}
+                  <br />Weirpacks are rules for English and apply only when English is checked.
+                {/if}
               </p>
 
               <input
                 type="file"
                 accept=".weirpack,application/zip"
                 multiple
-                disabled={weirpackBusy}
+                disabled={weirpackBusy || language !== 'en'}
                 bind:this={fileInputRef}
                 onchange={handleWeirpackUpload}
                 class="hidden"
@@ -1119,7 +1122,7 @@ async function removeWeirpack(id: string) {
               <Button
                 size="sm"
                 class="h-9 w-48 shrink-0 cursor-pointer text-xs font-semibold bg-primary! text-black! hover:bg-primary/85! outline-none! focus:outline-none! focus:ring-0! focus-visible:ring-2! focus-visible:ring-primary!"
-                disabled={weirpackBusy}
+                disabled={weirpackBusy || language !== 'en'}
                 on:click={() => fileInputRef?.click()}
               >
                 {weirpackBusy ? 'Uploading...' : 'Browse Weirpacks'}
