@@ -62,6 +62,7 @@ import {
 	type SetHotkeyRequest,
 	type SetIsolateEnglishRequest,
 	type SetLanguageRequest,
+	type SetPluginDialectRequest,
 	type SetReviewedRequest,
 	type SetUserDictionaryRequest,
 	type UnitResponse,
@@ -272,6 +273,8 @@ function handleRequest(message: Request, sender?: chrome.runtime.MessageSender):
 			return handleGetLanguage();
 		case 'setLanguage':
 			return handleSetLanguage(message);
+		case 'setPluginDialect':
+			return handleSetPluginDialect(message);
 		case 'getIsolateEnglish':
 			return handleGetIsolateEnglish();
 		case 'setIsolateEnglish':
@@ -448,7 +451,14 @@ async function handleSetConfig(req: SetConfigRequest): Promise<UnitResponse> {
 
 async function handleGetLanguage(): Promise<GetLanguageResponse> {
 	await ensureLinterReady();
-	return { kind: 'getLanguage', language, installed: await listPlugins() };
+	const plugin = linter instanceof PluginLinter ? linter : null;
+	return {
+		kind: 'getLanguage',
+		language,
+		installed: await listPlugins(),
+		dialects: plugin == null ? [] : (await plugin.info()).dialects,
+		dialect: plugin == null ? null : await plugin.getPluginDialect(),
+	};
 }
 
 async function handleSetLanguage(req: SetLanguageRequest): Promise<UnitResponse> {
@@ -456,6 +466,24 @@ async function handleSetLanguage(req: SetLanguageRequest): Promise<UnitResponse>
 	const switched = linterReady.then(() => setLanguage(req.language));
 	linterReady = switched.catch((err) => console.error('Failed to switch language:', err));
 	await switched;
+
+	return createUnitResponse();
+}
+
+async function handleSetPluginDialect(req: SetPluginDialectRequest): Promise<UnitResponse> {
+	// A plugin takes the dialect with each lint request, so the linter is not rebuilt. The dialect
+	// is stored after the linter has it, so content scripts that re-lint on the change get it.
+	const changed = linterReady.then(async () => {
+		if (!(linter instanceof PluginLinter)) return;
+		const { dialects } = await linter.info();
+		if (!dialects.some((d) => d.id === req.dialect)) {
+			throw new Error(`The language '${language}' has no dialect '${req.dialect}'.`);
+		}
+		await linter.setPluginDialect(req.dialect);
+		await chrome.storage.local.set({ [languageKey('dialect')]: req.dialect });
+	});
+	linterReady = changed.catch((err) => console.error('Failed to set the dialect:', err));
+	await changed;
 
 	return createUnitResponse();
 }
@@ -924,6 +952,10 @@ async function initializeLinter(dialect: Dialect) {
 		});
 	}
 
+	if (linter instanceof PluginLinter) {
+		await linter.setPluginDialect(await getPluginDialect(linter));
+	}
+
 	await Promise.all([
 		getIgnoredLints().then((i) => linter.importIgnoredLints(i)),
 		getUserDictionary().then((u) => linter.importWords(u)),
@@ -933,6 +965,20 @@ async function initializeLinter(dialect: Dialect) {
 	]);
 
 	await linter.setup();
+}
+
+/**
+ * The stored dialect of the plugin's language if the plugin still has it, else the plugin's
+ * default, else its first dialect; `null` for a plugin without dialects.
+ */
+async function getPluginDialect(plugin: PluginLinter): Promise<string | null> {
+	const { dialects, default_dialect } = await plugin.info();
+	const key = languageKey('dialect');
+	const stored = (await chrome.storage.local.get(key))[key];
+	const known = (id: unknown) => dialects.some((d) => d.id === id);
+	if (known(stored)) return stored as string;
+	if (known(default_dialect)) return default_dialect;
+	return dialects[0]?.id ?? null;
 }
 
 /** The storage key for a per-language setting: English keeps the plain name. */
