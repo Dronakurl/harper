@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, test, vi } from 'vitest';
 import { binary } from './binaries/binary';
 import LocalLinter from './LocalLinter';
+import type { StructuredLintBoolSetting, StructuredLintSetting } from './main';
 import PluginLinter, { answersTo, structureRules } from './PluginLinter';
 
 // `just test-harperjs` builds the `echo` example plugin of harper-plugin-api into this file.
@@ -87,11 +88,50 @@ describe('PluginLinter', () => {
 
 	test('can switch a rule off', async () => {
 		const linter = new PluginLinter({ plugin: bytes });
-		expect(await linter.getLintConfig()).toEqual({ Repeat: true, Teh: true });
+		expect(await linter.getLintConfig()).toEqual({ Repeat: null, Shout: null, Teh: null });
 
 		await linter.setLintConfig({ Repeat: false });
 		const lints = await linter.lint('teh cat cat', { language: 'plaintext' });
 		expect(lints.map((l) => l.lint_kind())).toEqual(['Spelling']);
+	});
+
+	test('a rule that is off by default stays off until the user switches it on', async () => {
+		const linter = new PluginLinter({ plugin: bytes });
+		expect((await linter.getDefaultLintConfig()).Shout).toBe(false);
+		expect(await linter.lint('LOUD', { language: 'plaintext' })).toHaveLength(0);
+
+		await linter.setLintConfig({ Shout: true });
+		const lints = await linter.lint('LOUD', { language: 'plaintext' });
+		expect(lints.map((l) => l.lint_kind())).toEqual(['Capitalization']);
+		expect(await linter.getLintConfig()).toEqual({ Repeat: null, Shout: true, Teh: null });
+	});
+
+	test('lints with the defaults of the rules the user left alone', async () => {
+		const linter = new PluginLinter({ plugin: bytes });
+		await linter.setLintConfig({ Repeat: false });
+
+		const call = vi.spyOn(linter as any, 'call');
+		await linter.lint('teh', { language: 'plaintext' });
+		expect(call).toHaveBeenLastCalledWith(
+			'lint',
+			expect.objectContaining({ config: { Repeat: false, Shout: false, Teh: true } }),
+		);
+	});
+
+	test('keeps only what the user changed, with every rule still listed', async () => {
+		const linter = new PluginLinter({ plugin: bytes });
+		// A configuration saved by an older build holds every rule, set to its default.
+		await linter.setLintConfig({ Repeat: false, Shout: false, Teh: true });
+		const config = await linter.getLintConfig();
+
+		expect(config).toEqual({ Repeat: false, Shout: null, Teh: null });
+		// What the options page counts: the total and the customized rules.
+		expect(Object.keys(config)).toHaveLength(3);
+		expect(Object.values(config).filter((v) => v != null)).toHaveLength(1);
+
+		// Setting a rule back to its default makes it uncustomized again.
+		await linter.setLintConfig({ ...config, Repeat: true });
+		expect(Object.values(await linter.getLintConfig()).every((v) => v === null)).toBe(true);
 	});
 
 	test('asks the plugin for the dialect it was given', async () => {
@@ -243,6 +283,12 @@ describe('structureRules', () => {
 		]);
 	});
 
+	test('a rule at its default shows the default state; a rule gets its label', () => {
+		const { settings } = structureRules(config, [], { A: 'Rule A' }, { C: false });
+		expect(settings[0]).toEqual({ Bool: { name: 'A', state: true, label: 'Rule A' } });
+		expect(settings[2]).toEqual({ Bool: { name: 'C', state: false, label: null } });
+	});
+
 	test('drops unknown names and empty groups; a rule in two groups stays in the first', () => {
 		const { settings } = structureRules(config, [
 			{ label: 'One', description: '', rules: ['A', 'Nope'] },
@@ -266,4 +312,39 @@ describe('PluginLinter rule groups', () => {
 		// "Repeat" is in no group.
 		expect(settings.some((s) => 'Bool' in s && s.Bool.name === 'Repeat')).toBe(true);
 	});
+
+	test('rules carry the names the plugin gives them and their default state', async () => {
+		const linter = new PluginLinter({ plugin: bytes });
+		const bools = flatBools((await linter.getStructuredLintConfig()).settings);
+		expect(bools.Teh).toEqual({ name: 'Teh', state: true, label: '“teh” for “the”' });
+		expect(bools.Repeat.label).toBe('Repeated words');
+		// "Shout" has no label and is off by default.
+		expect(bools.Shout).toEqual({ name: 'Shout', state: false, label: null });
+	});
+
+	test('a plugin without rule labels leaves every label empty', async () => {
+		const linter = new PluginLinter({ plugin: bytes });
+		// What a plugin built before `rule_labels` answers.
+		const call = (linter as any).call.bind(linter);
+		vi.spyOn(linter as any, 'call').mockImplementation((method: any, params: any) =>
+			method === 'rule_labels'
+				? Promise.reject(new Error('Plugin error: invalid request: unknown variant'))
+				: call(method, params),
+		);
+		const bools = flatBools((await linter.getStructuredLintConfig()).settings);
+		expect(Object.values(bools).map((b) => b.label)).toEqual([null, null, null]);
+		expect(bools.Shout.state).toBe(false);
+	});
 });
+
+/** The rule switches of a structured configuration, by rule name, groups opened. */
+function flatBools(
+	settings: StructuredLintSetting[],
+): Record<string, StructuredLintBoolSetting['Bool']> {
+	const out: Record<string, StructuredLintBoolSetting['Bool']> = {};
+	for (const s of settings) {
+		if ('Bool' in s) out[s.Bool.name] = s.Bool;
+		else if ('Group' in s) Object.assign(out, flatBools(s.Group.child.settings));
+	}
+	return out;
+}

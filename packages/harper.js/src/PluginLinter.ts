@@ -33,13 +33,18 @@ export interface PluginRuleGroup {
  * their group. A name the plugin does not have is dropped, a rule in several groups stays in the
  * first, and a rule in no group follows the groups on its own. Without groups every rule stands
  * alone.
+ *
+ * A rule left at its default (`null`) shows the state in `defaults`, and is on if that has none.
+ * A rule gets its name from `labels`; without one its label is `null`.
  */
 export function structureRules(
 	config: LintConfig,
 	groups: PluginRuleGroup[],
+	labels: Record<string, string> = {},
+	defaults: LintConfig = {},
 ): StructuredLintConfig {
 	const bool = (name: string): StructuredLintSetting => ({
-		Bool: { name, state: config[name] ?? true, label: null },
+		Bool: { name, state: config[name] ?? defaults[name] ?? true, label: labels[name] ?? null },
 	});
 	const placed = new Set<string>();
 	const settings: StructuredLintSetting[] = [];
@@ -394,7 +399,7 @@ export default class PluginLinter implements Linter {
 	}
 
 	private async runLint(text: string, options?: LintOptions): Promise<PluginLintObject[]> {
-		const config = this.config ?? (await this.getLintConfig());
+		const config = withDefaults(this.config ?? {}, await this.getDefaultLintConfig());
 
 		const wire = await this.call<PluginLintWire[]>('lint', {
 			text,
@@ -478,16 +483,25 @@ export default class PluginLinter implements Linter {
 		return JSON.stringify(await this.getDefaultLintConfig());
 	}
 
+	/**
+	 * Every rule of the plugin, with the state the user chose for it, or `null` where the user
+	 * left the plugin's default. The defaults are in `getDefaultLintConfig`.
+	 */
 	async getLintConfig(): Promise<LintConfig> {
-		return this.config ?? (await this.getDefaultLintConfig());
+		return this.config ?? onlyChanges({}, await this.getDefaultLintConfig());
 	}
 
 	async getLintConfigAsJSON(): Promise<string> {
 		return JSON.stringify(await this.getLintConfig());
 	}
 
+	/**
+	 * Keeps a rule's state only where it differs from the plugin's default and `null` for the
+	 * rest, so that a configuration counts only what the user changed. Rules missing from
+	 * `config` are left at their default.
+	 */
 	async setLintConfig(config: LintConfig): Promise<void> {
-		this.config = { ...(await this.getDefaultLintConfig()), ...config };
+		this.config = onlyChanges(config, await this.getDefaultLintConfig());
 	}
 
 	async setLintConfigWithJSON(config: string): Promise<void> {
@@ -495,7 +509,12 @@ export default class PluginLinter implements Linter {
 	}
 
 	async getStructuredLintConfig(): Promise<StructuredLintConfig> {
-		return structureRules(await this.getLintConfig(), await this.getRuleGroups());
+		return structureRules(
+			await this.getLintConfig(),
+			await this.getRuleGroups(),
+			await this.getRuleLabels(),
+			await this.getDefaultLintConfig(),
+		);
 	}
 
 	/** The themes the plugin lists its rules under. A plugin that predates them answers the
@@ -506,6 +525,17 @@ export default class PluginLinter implements Linter {
 		} catch (e) {
 			if (e instanceof WebAssembly.RuntimeError) throw e;
 			return [];
+		}
+	}
+
+	/** The names the plugin gives its rules. A plugin that predates them answers the request with
+	 * an error, which also means that it has none. */
+	private async getRuleLabels(): Promise<Record<string, string>> {
+		try {
+			return await this.call<Record<string, string>>('rule_labels', undefined);
+		} catch (e) {
+			if (e instanceof WebAssembly.RuntimeError) throw e;
+			return {};
 		}
 	}
 
@@ -624,6 +654,31 @@ export default class PluginLinter implements Linter {
 	async loadWeirpackFromBytes(_bytes: Uint8Array): Promise<WeirpackTestFailures | undefined> {
 		throw new Error('Weirpacks are not available for plugin languages.');
 	}
+}
+
+/**
+ * `config` with `null` for every rule whose state is the plugin's default. Every rule of the
+ * plugin keeps its key, so that a host can count and switch all of them; a rule the plugin does
+ * not have keeps its value.
+ */
+function onlyChanges(config: LintConfig, defaults: LintConfig): LintConfig {
+	const out: LintConfig = {};
+	for (const name of Object.keys(defaults)) out[name] = null;
+	for (const [name, value] of Object.entries(config)) {
+		// A plugin's `null` default means on, as in `structureRules`.
+		const fallback = name in defaults ? (defaults[name] ?? true) : undefined;
+		out[name] = value == null || value === fallback ? null : value;
+	}
+	return out;
+}
+
+/** `config` with the plugin's default for every rule left at `null`, as the plugin lints with it. */
+function withDefaults(config: LintConfig, defaults: LintConfig): LintConfig {
+	const out: LintConfig = { ...defaults };
+	for (const [name, value] of Object.entries(config)) {
+		if (value != null) out[name] = value;
+	}
+	return out;
 }
 
 /** Keep the more important lint (lower priority number) of any two that overlap. */
