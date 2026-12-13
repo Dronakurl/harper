@@ -121,6 +121,27 @@ fn user_words_and_config() {
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].label, "Typos");
     assert_eq!(groups[0].rules, ["Teh"]);
+
+    let labels = plugin.rule_labels();
+    assert_eq!(labels["Repeat"], "Repeated words");
+    assert!(!labels.contains_key("Shout"));
+}
+
+#[test]
+fn a_rule_that_is_off_by_default_stays_off_until_switched_on() {
+    let Some(path) = echo() else { return };
+    let plugin = PluginHost::new().unwrap().load_file(&path).unwrap();
+    assert_eq!(
+        plugin.default_config().unwrap().get("Shout"),
+        Some(&Some(false))
+    );
+    assert!(plugin.lint(&LintRequest::plain("LOUD")).unwrap().is_empty());
+
+    let mut req = LintRequest::plain("LOUD");
+    req.config = Some([("Shout".to_string(), Some(true))].into());
+    let lints = plugin.lint(&req).unwrap();
+    assert_eq!(lints.len(), 1);
+    assert_eq!(lints[0].rule, "Shout");
 }
 
 #[test]

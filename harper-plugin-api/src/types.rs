@@ -154,6 +154,8 @@ pub enum Request {
     DefaultConfig,
     /// See [`LanguagePlugin::rule_groups`](crate::LanguagePlugin::rule_groups).
     RuleGroups,
+    /// See [`LanguagePlugin::rule_labels`](crate::LanguagePlugin::rule_labels).
+    RuleLabels,
     Detect {
         text: String,
         /// See [`LanguagePlugin::detect`](crate::LanguagePlugin::detect).
