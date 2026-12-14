@@ -27,6 +27,7 @@ fn handle<P: LanguagePlugin>(slot: &mut Option<P>, req: Request) -> Value {
             json!({ "ok": slot.get_or_insert_with(P::new).lint_descriptions() })
         }
         Request::RuleGroups => json!({ "ok": P::rule_groups() }),
+        Request::RuleLabels => json!({ "ok": P::rule_labels() }),
         Request::DefaultConfig => json!({ "ok": slot.get_or_insert_with(P::new).default_config() }),
         Request::Words { offset, limit } => {
             json!({ "ok": slot.get_or_insert_with(P::new).words(offset, limit) })
@@ -115,6 +116,16 @@ mod tests {
         let out = dispatch(&mut slot, br#"{"method":"rule_groups"}"#);
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["ok"], serde_json::json!([]));
+        assert_eq!(CREATED.with(|c| c.get()), 0);
+    }
+
+    #[test]
+    fn rule_labels_are_empty_by_default_and_do_not_construct_the_plugin() {
+        CREATED.with(|c| c.set(0));
+        let mut slot: Option<Counting> = None;
+        let out = dispatch(&mut slot, br#"{"method":"rule_labels"}"#);
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["ok"], serde_json::json!({}));
         assert_eq!(CREATED.with(|c| c.get()), 0);
     }
 

@@ -1,5 +1,6 @@
 //! A tiny made-up language ("Echo") used to test the whole plugin path without shipping a
-//! real second language in this repository. It flags the word "teh" and doubled words.
+//! real second language in this repository. It flags the word "teh" and doubled words, and,
+//! when switched on, words in capitals.
 
 use std::collections::BTreeMap;
 
@@ -11,6 +12,9 @@ use harper_plugin_api::{
 struct Echo;
 
 const ECHO_WORDS: usize = 45_000;
+
+/// The rules and whether each is on by default. `Shout` is off until the user switches it on.
+const RULES: [(&str, bool); 3] = [("Teh", true), ("Repeat", true), ("Shout", false)];
 
 impl LanguagePlugin for Echo {
     fn info() -> PluginInfo {
@@ -75,11 +79,15 @@ impl LanguagePlugin for Echo {
         BTreeMap::from([
             ("Teh".into(), "Flags “teh”.".into()),
             ("Repeat".into(), "Flags repeated words.".into()),
+            ("Shout".into(), "Flags words in capitals.".into()),
         ])
     }
 
     fn default_config(&self) -> PluginConfig {
-        BTreeMap::from([("Teh".into(), Some(true)), ("Repeat".into(), Some(true))])
+        RULES
+            .iter()
+            .map(|(rule, on)| (rule.to_string(), Some(*on)))
+            .collect()
     }
 
     fn rule_groups() -> Vec<RuleGroup> {
@@ -88,6 +96,14 @@ impl LanguagePlugin for Echo {
             description: "Slips of the keyboard.".into(),
             rules: vec!["Teh".into()],
         }]
+    }
+
+    /// `Shout` has no label, so that hosts can be tested with a rule that has none.
+    fn rule_labels() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("Teh".into(), "“teh” for “the”".into()),
+            ("Repeat".into(), "Repeated words".into()),
+        ])
     }
 
     /// Echo's "dictionary" is the words `w0` to `w44999` in that order: enough for a host to have
@@ -109,11 +125,12 @@ impl LanguagePlugin for Echo {
 impl Echo {
     /// Lint `chars` (a region of the text) and report spans shifted by `offset`.
     fn lint_chars(&self, req: &LintRequest, chars: &[char], offset: usize) -> Vec<PluginLint> {
+        // A rule the request does not set keeps its default.
         let enabled = |rule: &str| {
             req.config
                 .as_ref()
                 .and_then(|c| c.get(rule).copied().flatten())
-                .unwrap_or(true)
+                .unwrap_or_else(|| RULES.iter().any(|(r, on)| *r == rule && *on))
         };
         let mut lints = Vec::new();
         let mut prev: Option<(usize, usize, String)> = None;
@@ -156,6 +173,16 @@ impl Echo {
                     },
                     suggestions: vec![PluginSuggestion::ReplaceWith(word.clone())],
                     priority: 31,
+                });
+            }
+            if enabled("Shout") && word.chars().count() > 1 && word == word.to_uppercase() {
+                lints.push(PluginLint {
+                    span: (start + offset, i + offset),
+                    rule: "Shout".into(),
+                    kind: "Capitalization".into(),
+                    message: "This word is in capitals.".into(),
+                    suggestions: vec![PluginSuggestion::ReplaceWith(lower.clone())],
+                    priority: 127,
                 });
             }
             prev = Some((start, i, lower));

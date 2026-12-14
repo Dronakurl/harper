@@ -139,6 +139,8 @@ const lints = await linter.lint(text);
 A plugin is a Rust crate compiled to `wasm32-unknown-unknown` that implements `LanguagePlugin` from the `harper-plugin-api` crate and calls `export_plugin!`.
 The plugin says which language it is (its id, a name, other names it answers to and its dialects), lints text and can tell how likely a text is to be in its language, which is what `auto` uses.
 It can also sort its rules into themes (`rule_groups`), so that the settings of the Chrome extension list them under headings like the English rules; without themes the rules are listed one after the other.
+It can give its rules names for those settings (`rule_labels`); a rule without one is shown under a name made from its key.
+`default_config` says which rules are on and which are off until the user switches them on.
 And it can hand out the words it knows (`words`), page by page, for `harper-cli words`.
 [`harper-plugin-api/examples/echo.rs`](https://github.com/Automattic/harper/blob/master/harper-plugin-api/examples/echo.rs) is a complete, tiny plugin, and the projects in the [list of language plugins](./available-languages) are full ones.
 

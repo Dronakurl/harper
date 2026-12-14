@@ -37,6 +37,13 @@ pub trait LanguagePlugin: Sized + 'static {
     fn rule_groups() -> Vec<RuleGroup> {
         Vec::new()
     }
+    /// The names a host shows for the rules in its settings, by rule name as it appears in
+    /// [`PluginConfig`]. Optional: a rule without one is shown under a name the host makes from
+    /// the rule name. Called without an instance, so that asking does not load the plugin's
+    /// dictionary.
+    fn rule_labels() -> std::collections::BTreeMap<String, String> {
+        std::collections::BTreeMap::new()
+    }
     /// How confident the plugin is that `text` is in its language (0..1), or `None` if it cannot
     /// tell. `english_ratio` is the share of its words that Harper's English dictionary knows,
     /// when the host has it. Called without an instance, so that asking does not load the

@@ -238,6 +238,12 @@ impl LoadedPlugin {
         self.send(&Request::RuleGroups).unwrap_or_default()
     }
 
+    /// The names the plugin gives its rules, by rule name; empty if it has none. Plugins from
+    /// before this request existed answer it with an error, which also means "none".
+    pub fn rule_labels(&self) -> BTreeMap<String, String> {
+        self.send(&Request::RuleLabels).unwrap_or_default()
+    }
+
     /// How sure the plugin is that `text` is in its language (0 to 1). The plugin is told how
     /// much of the text Harper's English dictionary knows.
     pub fn detect(&self, text: &str) -> Result<Option<f32>> {
