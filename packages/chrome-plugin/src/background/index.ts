@@ -1,21 +1,27 @@
 import {
 	createBinaryModuleFromUrl,
-	type Dialect,
+	Dialect,
 	type LintConfig,
+	type Linter,
 	LocalLinter,
+	PluginLinter,
 	unpackWeirpackBytes,
 } from 'harper.js';
 import { type UnpackedLintGroups, unpackLint } from 'lint-framework';
+import { defaultLanguage } from '../bundledPlugins';
 import type { PopupState } from '../PopupState';
+import { getPluginSource, listPlugins } from '../pluginStore';
 import {
 	ActivationKey,
 	type AddToUserDictionaryRequest,
 	type AddWeirpackRequest,
+	type ClearIgnoredLintsRequest,
 	type ClearIgnoredLintsResponse,
 	createUnitResponse,
 	type GetActivationKeyResponse,
 	type GetConfigRequest,
 	type GetConfigResponse,
+	type GetConfiguredDomainsResponse,
 	type GetDefaultStatusResponse,
 	type GetDelayRequest,
 	type GetDelayResponse,
@@ -28,6 +34,7 @@ import {
 	type GetInstalledOnRequest,
 	type GetInstalledOnResponse,
 	type GetIsolateEnglishResponse,
+	type GetLanguageResponse,
 	type GetLintDescriptionsRequest,
 	type GetLintDescriptionsResponse,
 	type GetReviewedRequest,
@@ -44,15 +51,20 @@ import {
 	type PostFormDataResponse,
 	type RemoveWeirpackRequest,
 	type Request,
+	type ResetDomainRequest,
 	type Response,
 	type SetActivationKeyRequest,
 	type SetConfigRequest,
+	type SetDefaultDomainsStatusRequest,
 	type SetDefaultStatusRequest,
 	type SetDelayRequest,
 	type SetDialectRequest,
 	type SetDomainStatusRequest,
+	type SetDomainStatusResponse,
 	type SetHotkeyRequest,
 	type SetIsolateEnglishRequest,
+	type SetLanguageRequest,
+	type SetPluginDialectRequest,
 	type SetReviewedRequest,
 	type SetUserDictionaryRequest,
 	type UnitResponse,
@@ -106,7 +118,9 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
 	}
 });
 
-let linter: LocalLinter;
+let linter: Linter;
+/** `en`, or the id of the language plugin the linter was built from. */
+let language = 'en';
 const WEIRPACKS_KEY = 'weirpacks';
 const linterStorageKeys = [
 	'dialect',
@@ -180,10 +194,17 @@ const defaultEnabledDomains = [
 ] as const;
 const defaultEnabledDomainSet = new Set<string>(defaultEnabledDomains);
 
-let linterReady = getDialect()
-	.then(setDialect)
+let linterReady = getStartLanguage()
+	.finally(() => setInstalledOnIfMissing())
+	.then(async ({ language: l, stored }) => {
+		language = l;
+		await setDialect(await getDialect());
+		// Keep the language a new profile starts with, so it stays once the profile is not new.
+		if (!stored && defaultLanguage !== 'en') {
+			await chrome.storage.local.set({ language });
+		}
+	})
 	.catch((err) => console.error('Failed to initialize linter:', err));
-setInstalledOnIfMissing();
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
 	if (areaName !== 'local') {
@@ -205,6 +226,19 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
 	}
 });
 
+// With a language plugin installed, a keyboard shortcut (set in the browser's extension shortcuts)
+// goes round English and the installed languages.
+chrome.commands?.onCommand.addListener((command) => {
+	if (command !== 'switch-language') return;
+	linterReady = linterReady
+		.then(async () => {
+			const choices = ['en', ...(await listPlugins()).map((p) => p.id)];
+			const next = choices[(choices.indexOf(language) + 1) % choices.length];
+			if (next !== language) await setLanguage(next);
+		})
+		.catch((err) => console.error('Failed to switch language:', err));
+});
+
 /** Await this function to "wait" for the linter to boot up. */
 async function ensureLinterReady() {
 	await linterReady;
@@ -218,7 +252,9 @@ async function enableDefaultDomains() {
 	}
 }
 
-enableDefaultDomains();
+const defaultDomainsReady = enableDefaultDomains().catch((err) =>
+	console.error('Failed to enable default domains:', err),
+);
 
 function handleRequest(message: Request, sender?: chrome.runtime.MessageSender): Promise<Response> {
 	console.log(`Handling ${message.kind} request`);
@@ -238,6 +274,12 @@ function handleRequest(message: Request, sender?: chrome.runtime.MessageSender):
 			return handleSetDialect(message);
 		case 'getDialect':
 			return handleGetDialect(message);
+		case 'getLanguage':
+			return handleGetLanguage();
+		case 'setLanguage':
+			return handleSetLanguage(message);
+		case 'setPluginDialect':
+			return handleSetPluginDialect(message);
 		case 'getIsolateEnglish':
 			return handleGetIsolateEnglish();
 		case 'setIsolateEnglish':
@@ -259,10 +301,16 @@ function handleRequest(message: Request, sender?: chrome.runtime.MessageSender):
 			return handleGetDomainStatus(message);
 		case 'setDomainStatus':
 			return handleSetDomainStatus(message);
+		case 'getConfiguredDomains':
+			return handleGetConfiguredDomains();
+		case 'setDefaultDomainsStatus':
+			return handleSetDefaultDomainsStatus(message);
+		case 'resetDomain':
+			return handleResetDomain(message);
 		case 'addToUserDictionary':
 			return handleAddToUserDictionary(message);
 		case 'clearIgnoredLints':
-			return handleClearIgnoredLints();
+			return handleClearIgnoredLints(message);
 		case 'ignoreLint':
 			return handleIgnoreLint(message);
 		case 'setDefaultStatus':
@@ -406,8 +454,56 @@ async function handleSetConfig(req: SetConfigRequest): Promise<UnitResponse> {
 	return createUnitResponse();
 }
 
+async function handleGetLanguage(): Promise<GetLanguageResponse> {
+	await ensureLinterReady();
+	const plugin = linter instanceof PluginLinter ? linter : null;
+	return {
+		kind: 'getLanguage',
+		language,
+		installed: await listPlugins(),
+		dialects: plugin == null ? [] : (await plugin.info()).dialects,
+		dialect: plugin == null ? null : await plugin.getPluginDialect(),
+	};
+}
+
+async function handleSetLanguage(req: SetLanguageRequest): Promise<UnitResponse> {
+	// Lint requests wait on `linterReady`, so none of them reaches the old linter mid-switch.
+	const switched = linterReady.then(() => setLanguage(req.language));
+	linterReady = switched.catch((err) => console.error('Failed to switch language:', err));
+	await switched;
+
+	return createUnitResponse();
+}
+
+async function handleSetPluginDialect(req: SetPluginDialectRequest): Promise<UnitResponse> {
+	// A plugin takes the dialect with each lint request, so the linter is not rebuilt. The dialect
+	// is stored after the linter has it, so content scripts that re-lint on the change get it.
+	const changed = linterReady.then(async () => {
+		if (!(linter instanceof PluginLinter)) return;
+		const { dialects } = await linter.info();
+		if (!dialects.some((d) => d.id === req.dialect)) {
+			throw new Error(`The language '${language}' has no dialect '${req.dialect}'.`);
+		}
+		await linter.setPluginDialect(req.dialect);
+		await chrome.storage.local.set({ [languageKey('dialect')]: req.dialect });
+	});
+	linterReady = changed.catch((err) => console.error('Failed to set the dialect:', err));
+	await changed;
+
+	return createUnitResponse();
+}
+
 async function handleSetDialect(req: SetDialectRequest): Promise<UnitResponse> {
-	await setDialect(req.dialect);
+	// Every options page sends its dialect when it opens. Rebuilding the linter outside the
+	// `linterReady` chain could run alongside a language switch, and the two builds then dispose
+	// each other's linter; an unchanged dialect needs no rebuild at all.
+	const changed = linterReady.then(async () => {
+		if (req.dialect !== (await getDialect())) {
+			await setDialect(req.dialect);
+		}
+	});
+	linterReady = changed.catch((err) => console.error('Failed to set dialect:', err));
+	await changed;
 
 	return createUnitResponse();
 }
@@ -436,12 +532,25 @@ async function handleSetDelay(req: SetDelayRequest): Promise<UnitResponse> {
 	return createUnitResponse();
 }
 
-/** Reset ignored suggestions globally and acknowledge only after the reset is saved. */
-async function handleClearIgnoredLints(): Promise<ClearIgnoredLintsResponse> {
+/**
+ * Reset the ignored suggestions of the current language, or of every language, and acknowledge
+ * only after the reset is saved.
+ */
+async function handleClearIgnoredLints(
+	req: ClearIgnoredLintsRequest,
+): Promise<ClearIgnoredLintsResponse> {
 	try {
 		await ensureLinterReady();
 		await linter.clearIgnoredLints();
 		await setIgnoredLints(await linter.exportIgnoredLints());
+		if (req.allLanguages) {
+			const current = languageKey('ignoredLints');
+			const all = await chrome.storage.local.get();
+			const others = Object.keys(all).filter(
+				(key) => (key === 'ignoredLints' || key.startsWith('ignoredLints:')) && key !== current,
+			);
+			await chrome.storage.local.remove(others);
+		}
 		return { kind: 'clearIgnoredLints', success: true };
 	} catch (error) {
 		console.error('Failed to clear ignored suggestions:', error);
@@ -465,12 +574,14 @@ async function handleGetDefaultStatus(): Promise<GetDefaultStatusResponse> {
 }
 
 async function handleGetEnabledDomains(): Promise<GetEnabledDomainsResponse> {
-	const all = await chrome.storage.local.get(null);
-	const prefix = formatDomainKey(''); // yields 'domainStatus '
-	const domains = Object.entries(all)
-		.filter(([k, v]) => typeof v === 'boolean' && v === true && k.startsWith(prefix))
-		.map(([k]) => k.substring(prefix.length))
-		.sort((a, b) => a.localeCompare(b));
+	await defaultDomainsReady;
+	const domains = [
+		...new Set(
+			(await getStoredDomainStatuses())
+				.filter((domain) => domain.enabled)
+				.map((domain) => stripWww(domain.domain)),
+		),
+	].sort();
 
 	return { kind: 'getEnabledDomains', domains };
 }
@@ -485,8 +596,72 @@ async function handleGetDomainStatus(
 	};
 }
 
-async function handleSetDomainStatus(req: SetDomainStatusRequest): Promise<UnitResponse> {
-	await setDomainEnable(req.domain, req.enabled, req.overrideValue);
+async function handleGetConfiguredDomains(): Promise<GetConfiguredDomainsResponse> {
+	await defaultDomainsReady;
+
+	// Non-default overrides, deduped so a legacy `www.` key can't shadow the canonical one.
+	const stored = await getStoredDomainStatuses();
+	const bareStoredKeys = new Set(
+		stored.map(({ domain }) => domain).filter((domain) => !domain.startsWith('www.')),
+	);
+	const customByDomain = new Map<string, boolean>();
+	for (const { domain, enabled } of stored) {
+		const normalized = stripWww(domain);
+		if (isDefaultDomain(normalized)) {
+			continue;
+		}
+		if (domain.startsWith('www.') && bareStoredKeys.has(normalized)) {
+			continue;
+		}
+		if (!customByDomain.has(normalized)) {
+			customByDomain.set(normalized, enabled);
+		}
+	}
+
+	const defaultDomains = await Promise.all(
+		defaultEnabledDomains.map(async (domain) => ({
+			domain,
+			enabled: await enabledForDomain(domain),
+			isDefault: true,
+		})),
+	);
+
+	const customDomains = [...customByDomain.entries()]
+		.map(([domain, enabled]) => ({ domain, enabled, isDefault: false }))
+		.sort((a, b) => a.domain.localeCompare(b.domain));
+
+	return {
+		kind: 'getConfiguredDomains',
+		domains: [...defaultDomains, ...customDomains],
+	};
+}
+
+async function handleSetDomainStatus(
+	req: SetDomainStatusRequest,
+): Promise<SetDomainStatusResponse> {
+	await defaultDomainsReady;
+	const changed = await setDomainEnable(req.domain, req.enabled, req.overrideValue);
+
+	return { kind: 'setDomainStatus', changed };
+}
+
+async function handleSetDefaultDomainsStatus(
+	req: SetDefaultDomainsStatusRequest,
+): Promise<UnitResponse> {
+	await defaultDomainsReady;
+	await chrome.storage.local.set(
+		Object.fromEntries(
+			defaultEnabledDomains.map((domain) => [formatDomainKey(stripWww(domain)), req.enabled]),
+		),
+	);
+
+	return createUnitResponse();
+}
+
+async function handleResetDomain(req: ResetDomainRequest): Promise<UnitResponse> {
+	await defaultDomainsReady;
+	const domain = stripWww(req.domain);
+	await chrome.storage.local.remove([formatDomainKey(domain), formatDomainKey(`www.${domain}`)]);
 
 	return createUnitResponse();
 }
@@ -508,9 +683,21 @@ async function handleGetLintDescriptions(
 }
 
 async function handleSetUserDictionary(req: SetUserDictionaryRequest): Promise<UnitResponse> {
-	await ensureLinterReady();
-	await resetDictionary();
-	await addToDictionary(req.words);
+	// Every options page sends the dictionary when it opens. Resetting it rebuilds the linter, so it
+	// waits its turn in `linterReady` (a language switch may be under way) and is skipped when the
+	// words are the same.
+	const changed = linterReady.then(async () => {
+		// The options page sends the words sorted.
+		const stored = (await getUserDictionary()).toSorted();
+		const words = req.words.toSorted();
+		const same = stored.length === words.length && stored.every((w, i) => w === words[i]);
+		if (!same) {
+			await resetDictionary();
+			await addToDictionary(req.words);
+		}
+	});
+	linterReady = changed.catch((err) => console.error('Failed to set the user dictionary:', err));
+	await changed;
 
 	return createUnitResponse();
 }
@@ -630,8 +817,26 @@ async function handleGetWeirpacks(): Promise<GetWeirpacksResponse> {
 	return { kind: 'getWeirpacks', weirpacks };
 }
 
-async function handleAddWeirpack(req: AddWeirpackRequest): Promise<UnitResponse> {
+/**
+ * Reports a failure in the response: a thrown error would leave the message unanswered, and the
+ * options page would see only that the message channel closed.
+ */
+async function handleAddWeirpack(
+	req: AddWeirpackRequest,
+): Promise<{ kind: 'addWeirpack'; error: string | null }> {
+	try {
+		await addWeirpack(req);
+		return { kind: 'addWeirpack', error: null };
+	} catch (e) {
+		return { kind: 'addWeirpack', error: e instanceof Error ? e.message : String(e) };
+	}
+}
+
+async function addWeirpack(req: AddWeirpackRequest): Promise<void> {
 	await ensureLinterReady();
+	if (language !== 'en') {
+		throw new Error('Weirpacks are rules for English. Switch the language to English to add one.');
+	}
 	const bytes = Uint8Array.from(req.bytes);
 	const failures = await linter.loadWeirpackFromBytes(bytes);
 	if (failures !== undefined) {
@@ -662,8 +867,6 @@ async function handleAddWeirpack(req: AddWeirpackRequest): Promise<UnitResponse>
 		bytesBase64: bytesToBase64(bytes),
 	});
 	await setStoredWeirpacks(current);
-
-	return createUnitResponse();
 }
 
 async function handleRemoveWeirpack(req: RemoveWeirpackRequest): Promise<UnitResponse> {
@@ -672,7 +875,7 @@ async function handleRemoveWeirpack(req: RemoveWeirpackRequest): Promise<UnitRes
 	const next = current.filter((item) => item.id !== req.id);
 	await setStoredWeirpacks(next);
 
-	initializeLinter(await linter.getDialect());
+	initializeLinter(await getDialect());
 	return createUnitResponse();
 }
 
@@ -683,31 +886,71 @@ async function setLintConfig(lintConfig: LintConfig): Promise<void> {
 
 	const json = await linter.getLintConfigAsJSON();
 
-	await chrome.storage.local.set({ lintConfig: json });
+	await chrome.storage.local.set({ [languageKey('lintConfig')]: json });
 }
 
 /** Get the lint configuration from permanent storage. */
 async function getLintConfig(): Promise<LintConfig> {
 	const json = await linter.getLintConfigAsJSON();
-	const resp = await chrome.storage.local.get({ lintConfig: json });
-	return JSON.parse(resp.lintConfig);
+	const key = languageKey('lintConfig');
+	const resp = await chrome.storage.local.get({ [key]: json });
+	return JSON.parse(resp[key]);
 }
 
-/** Update the linter's ignored suggestions and save them to permanent storage. */
+/**
+ * Update the linter's ignored suggestions and save them to permanent storage.
+ *
+ * Each language keeps its own list: the English linter and a language plugin hash suggestions
+ * differently and store the hashes in different formats.
+ */
 async function setIgnoredLints(state: string): Promise<void> {
 	await linter.importIgnoredLints(state);
 	linterHasPersistedState = true;
 
 	const json = await linter.exportIgnoredLints();
 
-	await chrome.storage.local.set({ ignoredLints: json });
+	await chrome.storage.local.set({ [languageKey('ignoredLints')]: json });
 }
 
 /** Get the ignored lint state from permanent storage. */
 async function getIgnoredLints(): Promise<string> {
-	const state = await linter.exportIgnoredLints();
-	const resp = await chrome.storage.local.get({ ignoredLints: state });
-	return resp.ignoredLints;
+	const key = languageKey('ignoredLints');
+	const resp = await chrome.storage.local.get([key, 'ignoredLints']);
+	if (typeof resp[key] === 'string') return resp[key];
+
+	// Builds before per-language lists kept a plugin's list under the plain key. Such a list is a
+	// JSON array; the English list is an object. Take it over for this plugin language.
+	if (language !== 'en' && isPluginIgnoredLints(resp.ignoredLints)) {
+		await chrome.storage.local.set({ [key]: resp.ignoredLints });
+		return resp.ignoredLints;
+	}
+
+	return linter.exportIgnoredLints();
+}
+
+function isPluginIgnoredLints(json: unknown): json is string {
+	if (typeof json !== 'string') return false;
+	try {
+		return Array.isArray(JSON.parse(json));
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Load the stored ignored suggestions into the linter. A list the linter cannot read (left by an
+ * older build) is skipped, so it cannot stop the linter, or a language switch, from coming up.
+ */
+async function loadIgnoredLints(): Promise<void> {
+	const stored = await getIgnoredLints();
+	try {
+		await linter.importIgnoredLints(stored);
+	} catch (err) {
+		console.warn(
+			`Harper: skipping stored ignored suggestions the '${language}' linter cannot read:`,
+			err,
+		);
+	}
 }
 
 async function getDialect(): Promise<Dialect> {
@@ -715,6 +958,16 @@ async function getDialect(): Promise<Dialect> {
 
 	// If user hasn't set a dialect, try to detect from browser language
 	if (resp.dialect === undefined) {
+		return detectBrowserDialect();
+	}
+
+	// Builds that listed whole languages as dialects stored values this build no longer knows
+	// (Slovak was 12), and `Linter.new` throws on them. Drop such a value and start over.
+	if (typeof Dialect[resp.dialect] !== 'string') {
+		console.warn(
+			`Harper: ignoring the stored dialect ${resp.dialect}, which this build does not know.`,
+		);
+		await chrome.storage.local.remove('dialect');
 		return detectBrowserDialect();
 	}
 
@@ -757,19 +1010,97 @@ async function initializeLinter(dialect: Dialect) {
 		linter.dispose();
 	}
 
-	linter = new LocalLinter({
-		binary: createBinaryModuleFromUrl(chrome.runtime.getURL('./wasm/harper_wasm_bg.wasm')),
-		dialect,
-	});
+	const plugin = language === 'en' ? null : await getPluginSource(language);
+	if (language !== 'en' && plugin == null) {
+		console.warn(`Harper: the language plugin '${language}' is not installed; using English.`);
+		language = 'en';
+	}
+
+	if (plugin != null) {
+		linter = new PluginLinter({ plugin });
+	} else {
+		linter = new LocalLinter({
+			binary: createBinaryModuleFromUrl(chrome.runtime.getURL('./wasm/harper_wasm_bg.wasm')),
+			dialect,
+		});
+	}
+
+	if (linter instanceof PluginLinter) {
+		await linter.setPluginDialect(await getPluginDialect(linter));
+	}
 
 	await Promise.all([
-		getIgnoredLints().then((i) => linter.importIgnoredLints(i)),
+		loadIgnoredLints(),
 		getUserDictionary().then((u) => linter.importWords(u)),
 		getLintConfig().then((c) => linter.setLintConfig(c)),
-		loadStoredWeirpacksIntoLinter(),
+		// Weirpacks are Weir rules for English.
+		language === 'en' ? loadStoredWeirpacksIntoLinter() : Promise.resolve(),
 	]);
 
 	await linter.setup();
+	await showLanguageOnIcon().catch((err) => console.error('Failed to show the language:', err));
+}
+
+/**
+ * Show the active language on the toolbar button, so it can be seen where no label is shown next
+ * to the field (Thunderbird's compose window). With English only there is nothing to tell apart.
+ */
+async function showLanguageOnIcon(): Promise<void> {
+	if (chrome.action?.setBadgeText == null) {
+		return;
+	}
+
+	const installed = await listPlugins();
+	const name =
+		language === 'en' ? 'English' : (installed.find((p) => p.id === language)?.name ?? language);
+	await chrome.action.setBadgeText({ text: installed.length === 0 ? '' : language.toUpperCase() });
+	await chrome.action.setBadgeBackgroundColor({ color: '#4b5563' });
+	const manifest = chrome.runtime.getManifest();
+	const title = manifest.action?.default_title ?? manifest.name;
+	await chrome.action.setTitle({ title: installed.length === 0 ? title : `Harper: ${name}` });
+}
+
+/**
+ * The stored dialect of the plugin's language if the plugin still has it, else the plugin's
+ * default, else its first dialect; `null` for a plugin without dialects.
+ */
+async function getPluginDialect(plugin: PluginLinter): Promise<string | null> {
+	const { dialects, default_dialect } = await plugin.info();
+	const key = languageKey('dialect');
+	const stored = (await chrome.storage.local.get(key))[key];
+	const known = (id: unknown) => dialects.some((d) => d.id === id);
+	if (known(stored)) return stored as string;
+	if (known(default_dialect)) return default_dialect;
+	return dialects[0]?.id ?? null;
+}
+
+/** The storage key for a per-language setting: English keeps the plain name. */
+function languageKey(name: string): string {
+	return language === 'en' ? name : `${name}:${language}`;
+}
+
+/**
+ * The language to start with: the one stored, or else the build's default language
+ * (`HARPER_DEFAULT_LANGUAGE`, English unless set) in a new profile. A profile that has run Harper
+ * before (`installedOn` is set) and has no language stored was checking English, and keeps it.
+ * Read it before `setInstalledOnIfMissing`.
+ */
+async function getStartLanguage(): Promise<{ language: string; stored: boolean }> {
+	const resp = await chrome.storage.local.get({ language: null, installedOn: null });
+	if (typeof resp.language === 'string') return { language: resp.language, stored: true };
+	return { language: resp.installedOn == null ? defaultLanguage : 'en', stored: false };
+}
+
+/**
+ * Switch the linter first and store the language after, so content scripts that re-lint on the
+ * storage change get lints in the new language. Call it from within the `linterReady` chain.
+ */
+async function setLanguage(next: string): Promise<void> {
+	linterHasPersistedState = true;
+	language = next;
+	await initializeLinter(await getDialect());
+	// `initializeLinter` falls back to English when the plugin is missing.
+	await chrome.storage.local.set({ language });
 }
 
 async function setDialect(dialect: Dialect) {
@@ -795,9 +1126,36 @@ function formatDomainKey(domain: string): string {
 	return `domainStatus ${domain}`;
 }
 
+/** Storage keys use `www.`-stripped hostnames. */
+function stripWww(domain: string): string {
+	return domain.replace(/^www\./, '');
+}
+
+async function getStoredDomainStatuses(): Promise<Array<{ domain: string; enabled: boolean }>> {
+	const all = await chrome.storage.local.get();
+	const prefix = formatDomainKey(''); // yields 'domainStatus '
+
+	return Object.entries(all)
+		.filter(([key, value]) => typeof value === 'boolean' && key.startsWith(prefix))
+		.map(([key, enabled]) => ({
+			domain: key.substring(prefix.length),
+			enabled: enabled as boolean,
+		}))
+		.sort((a, b) => a.domain.localeCompare(b.domain));
+}
+
+/**
+ * Try the canonical key first, then the legacy `www.` key, for either hostname.
+ */
 function getDomainLookupCandidates(domain: string): string[] {
-	const withoutWww = domain.replace(/^www\./, '');
-	return withoutWww === domain ? [domain] : [domain, withoutWww];
+	const bare = stripWww(domain);
+	return [bare, `www.${bare}`];
+}
+
+/** True if the domain is a bundled default or a `www.`-stripped alias of one. */
+function isDefaultDomain(domain: string): boolean {
+	const bare = stripWww(domain);
+	return defaultEnabledDomainSet.has(bare) || defaultEnabledDomainSet.has(`www.${bare}`);
 }
 
 /**
@@ -827,9 +1185,7 @@ async function enabledForDomain(domain: string): Promise<boolean> {
 		return stored;
 	}
 
-	if (
-		getDomainLookupCandidates(domain).some((candidate) => defaultEnabledDomainSet.has(candidate))
-	) {
+	if (isDefaultDomain(domain)) {
 		return true;
 	}
 
@@ -839,17 +1195,27 @@ async function enabledForDomain(domain: string): Promise<boolean> {
 /** Set whether Harper is enabled for a given domain.
  *
  * @param overrideValue dictates whether this should override a previous setting.
+ * @returns whether the effective enable/disable state changed.
  * */
-async function setDomainEnable(domain: string, status: boolean, overrideValue = true) {
+async function setDomainEnable(
+	domain: string,
+	status: boolean,
+	overrideValue = true,
+): Promise<boolean> {
 	let shouldSet = !(await isDomainSet(domain));
 
 	if (overrideValue) {
 		shouldSet = true;
 	}
 
-	if (shouldSet) {
-		await chrome.storage.local.set({ [formatDomainKey(domain)]: status });
+	if (!shouldSet) {
+		return false;
 	}
+
+	const changed = (await enabledForDomain(domain)) !== status;
+	await chrome.storage.local.set({ [formatDomainKey(stripWww(domain))]: status });
+
+	return changed;
 }
 
 /** Set whether Harper is enabled by default. */
@@ -870,15 +1236,15 @@ async function isDomainSet(domain: string): Promise<boolean> {
 
 /** Reset the persistent user dictionary. */
 async function resetDictionary(): Promise<void> {
+	await mergeLanguageDictionaries();
 	await chrome.storage.local.set({ userDictionary: null });
 
-	initializeLinter(await linter.getDialect());
+	await initializeLinter(await getDialect());
 }
 
 /** Add words to the persistent user dictionary. */
 async function addToDictionary(words: string[]): Promise<void> {
-	const exported = await linter.exportWords();
-	exported.push(...words);
+	const exported = [...new Set([...(await linter.exportWords()), ...words])];
 	linterHasPersistedState = true;
 
 	await Promise.all([
@@ -887,10 +1253,37 @@ async function addToDictionary(words: string[]): Promise<void> {
 	]);
 }
 
-/** Grab the user dictionary from persistent storage. */
+/** Grab the user dictionary from persistent storage. It is shared by all languages. */
 async function getUserDictionary(): Promise<string[]> {
+	await mergeLanguageDictionaries();
 	const resp = await chrome.storage.local.get({ userDictionary: [] });
-	return resp.userDictionary;
+	// `resetDictionary` stores null, which the default above does not replace.
+	return resp.userDictionary ?? [];
+}
+
+let languageDictionariesMerged: Promise<void> | undefined;
+
+/**
+ * Earlier builds kept a dictionary for each language plugin under `userDictionary:<language>`.
+ * Move those words into the shared dictionary once, so nothing added before is lost.
+ */
+function mergeLanguageDictionaries(): Promise<void> {
+	languageDictionariesMerged ??= (async () => {
+		const stored = await chrome.storage.local.get(null);
+		const keys = Object.keys(stored).filter((key) => key.startsWith('userDictionary:'));
+		if (keys.length === 0) {
+			return;
+		}
+		const words = [stored.userDictionary, ...keys.map((key) => stored[key])].flatMap((list) =>
+			Array.isArray(list) ? list : [],
+		);
+		await chrome.storage.local.set({ userDictionary: [...new Set(words)] });
+		await chrome.storage.local.remove(keys);
+	})().catch((err) => {
+		console.error('Failed to merge the dictionaries of the languages:', err);
+		languageDictionariesMerged = undefined;
+	});
+	return languageDictionariesMerged;
 }
 
 /** Record the date the extension was installed, if it's missing. */

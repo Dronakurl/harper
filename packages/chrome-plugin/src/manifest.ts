@@ -90,7 +90,15 @@ export default defineManifest({
 	icons: {
 		'512': 'logo.png',
 	},
-	permissions: ['storage', 'tabs'],
+	// `unlimitedStorage`: a language plugin is tens of megabytes.
+	commands: {
+		'switch-language': {
+			// Ctrl+Space alone switches the input source on macOS and in some input methods.
+			suggested_key: { default: 'Ctrl+Shift+Space' },
+			description: 'Switch to the next language',
+		},
+	},
+	permissions: ['storage', 'tabs', 'unlimitedStorage'],
 	content_security_policy: {
 		extension_pages: makeExtensionCSP(isDev),
 	},

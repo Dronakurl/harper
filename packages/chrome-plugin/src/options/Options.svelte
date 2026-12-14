@@ -3,13 +3,18 @@ import { Button, Card, Input, Select, Textarea } from 'components';
 import {
 	Dialect,
 	type LintConfig,
+	type PluginDialectInfo,
+	PluginLinter,
 	type StructuredLintConfig,
 	type StructuredLintSetting,
 } from 'harper.js';
 import { tick } from 'svelte';
 import logo from '/logo.png';
+import { SHOW_LANGUAGE_BADGE_KEY } from '../contentScript/languageBadge';
 import ProtocolClient from '../ProtocolClient';
-import type { Hotkey, Modifier, WeirpackMeta } from '../protocol';
+import { findBundledPlugin } from '../bundledPlugins';
+import { type InstalledPlugin, removePlugin, savePlugin } from '../pluginStore';
+import type { DomainStatus, Hotkey, Modifier, WeirpackMeta } from '../protocol';
 import { ActivationKey } from '../protocol';
 import StructuredRuleSettings from './StructuredRuleSettings.svelte';
 
@@ -17,11 +22,17 @@ let loaded = $state(false);
 let clearingIgnoredSuggestions = $state(false);
 let ignoredSuggestionsStatus = $state('');
 
-/** Confirm a global reset and report completion or failure without changing other settings. */
-async function clearIgnoredSuggestions(): Promise<void> {
+/**
+ * Confirm a reset across all websites, for the current language or for every language, and report
+ * completion or failure without changing other settings.
+ */
+async function clearIgnoredSuggestions(allLanguages = false): Promise<void> {
+	const scope =
+		allLanguages || installedLanguages.length === 0 ? '' : ` in ${currentLanguageName()}`;
+	const which = allLanguages ? ' in all languages' : scope;
 	if (
 		!window.confirm(
-			'Clear ignored suggestions across all websites? Custom dictionary words and disabled rules will not change.',
+			`Clear ignored suggestions${which} across all websites? Custom dictionary words and disabled rules will not change.`,
 		)
 	) {
 		return;
@@ -29,7 +40,7 @@ async function clearIgnoredSuggestions(): Promise<void> {
 	clearingIgnoredSuggestions = true;
 	ignoredSuggestionsStatus = '';
 	try {
-		await ProtocolClient.clearIgnoredLints();
+		await ProtocolClient.clearIgnoredLints(allLanguages);
 		ignoredSuggestionsStatus =
 			'Ignored suggestions cleared. Reload open pages to show suggestions again.';
 	} catch {
@@ -51,6 +62,23 @@ let openSuggestionsOnHover = $state(false);
 let delay = $state(0);
 let delayLoaded = $state(false);
 let defaultEnabled = $state(false);
+let configuredDomains: DomainStatus[] = $state([]);
+let siteSearch = $state('');
+let siteSearchLower = $derived(siteSearch.trim().toLowerCase());
+let defaultDomainsBusy = $state(false);
+let filteredConfiguredDomains = $derived(
+	configuredDomains.filter((domain) => domain.domain.includes(siteSearchLower)),
+);
+let anyDefaultDomainsEnabled = $derived(
+	configuredDomains.some((domain) => domain.isDefault && domain.enabled),
+);
+let sitePreferencesOpen = $state(false);
+
+$effect(() => {
+	if (siteSearchLower) {
+		sitePreferencesOpen = true;
+	}
+});
 let activationKey: ActivationKey = $state(ActivationKey.Off);
 let userDict = $state('');
 let hotkey: Hotkey = $state({ modifiers: ['Ctrl'], key: 'E' });
@@ -66,6 +94,123 @@ let weirpackError = $state('');
 let fileInputRef: HTMLInputElement | undefined = $state();
 /** Announced to screen readers through a polite live region. */
 let statusMessage = $state('');
+let language = $state('en');
+let installedLanguages: InstalledPlugin[] = $state([]);
+/** The dialects of the language plugin being checked; English dialects are `dialect`. */
+let pluginDialects: PluginDialectInfo[] = $state([]);
+let pluginDialect: string | null = $state(null);
+let languageName = $derived(
+	language === 'en'
+		? 'English'
+		: (installedLanguages.find((plugin) => plugin.id === language)?.name ?? language),
+);
+
+function applyLanguageState(state: Awaited<ReturnType<typeof ProtocolClient.getLanguage>>) {
+	language = state.language;
+	installedLanguages = state.installed;
+	pluginDialects = state.dialects;
+	pluginDialect = state.dialect;
+}
+
+async function changePluginDialect(next: string) {
+	try {
+		await ProtocolClient.setPluginDialect(next);
+	} catch (e) {
+		console.error('Failed to set the dialect:', e);
+	}
+	applyLanguageState(await ProtocolClient.getLanguage());
+}
+let languageBusy = $state(false);
+let showLanguageBadge = $state(true);
+
+chrome.storage.local.get({ [SHOW_LANGUAGE_BADGE_KEY]: true }).then((items) => {
+	showLanguageBadge = items[SHOW_LANGUAGE_BADGE_KEY] !== false;
+});
+let languageError = $state('');
+
+function currentLanguageName(): string {
+	return installedLanguages.find((plugin) => plugin.id === language)?.name ?? 'English';
+}
+
+let rulesRequest = 0;
+
+async function reloadRules() {
+	// Language switches can overlap; only the rules asked for last are shown.
+	const request = ++rulesRequest;
+	const [nextLintConfig, nextStructuredConfig, nextLintDescriptions] = await Promise.all([
+		ProtocolClient.getLintConfig(),
+		ProtocolClient.getStructuredLintConfig(),
+		ProtocolClient.getLintDescriptions(),
+	]);
+	if (request !== rulesRequest) return;
+	lintConfig = nextLintConfig;
+	structuredLintConfig = nextStructuredConfig;
+	lintDescriptions = nextLintDescriptions;
+}
+
+async function changeLanguage(next: string) {
+	languageBusy = true;
+	languageError = '';
+	try {
+		await ProtocolClient.setLanguage(next);
+		applyLanguageState(await ProtocolClient.getLanguage());
+		await reloadRules();
+	} catch (e) {
+		languageError = e instanceof Error ? e.message : String(e);
+	} finally {
+		languageBusy = false;
+	}
+}
+
+// The language can also change elsewhere: the keyboard shortcut, or another options page.
+chrome.storage.onChanged.addListener((changes, areaName) => {
+	if (areaName !== 'local' || changes.language == null) return;
+	const next = changes.language.newValue;
+	if (typeof next !== 'string' || next === language) return;
+	language = next;
+	reloadRules().catch((e) => console.error('Failed to reload rules:', e));
+	ProtocolClient.getLanguage()
+		.then(applyLanguageState)
+		.catch((e) => console.error('Failed to reload the language:', e));
+});
+
+async function addLanguage(e: Event) {
+	const input = e.target as HTMLInputElement;
+	const file = input.files?.[0];
+	if (file == null) return;
+
+	languageBusy = true;
+	languageError = '';
+	try {
+		const bytes = await file.arrayBuffer();
+		// Loading it is the check: it must be a Harper plugin of a version this Harper speaks.
+		const probe = new PluginLinter({ plugin: bytes });
+		const info = await probe.info();
+		await savePlugin({ id: info.id, name: info.name, version: info.plugin_version }, bytes);
+		installedLanguages = (await ProtocolClient.getLanguage()).installed;
+		input.value = '';
+		await changeLanguage(info.id);
+	} catch (err) {
+		languageError = `That is not a usable language plugin: ${err instanceof Error ? err.message : String(err)}`;
+	} finally {
+		languageBusy = false;
+	}
+}
+
+async function deleteLanguage(id: string) {
+	languageBusy = true;
+	try {
+		await removePlugin(id);
+		if (language === id) {
+			// A bundled plugin for the language takes the removed one's place.
+			await ProtocolClient.setLanguage(findBundledPlugin(id) == null ? 'en' : id);
+			await reloadRules();
+		}
+		applyLanguageState(await ProtocolClient.getLanguage());
+	} finally {
+		languageBusy = false;
+	}
+}
 
 $effect(() => {
 	if (!loaded) return;
@@ -116,6 +261,7 @@ Promise.all([
 	ProtocolClient.getHotkey(),
 	ProtocolClient.getUserDictionary(),
 	ProtocolClient.getWeirpacks(),
+	ProtocolClient.getLanguage(),
 ]).then(
 	([
 		nextLintConfig,
@@ -130,6 +276,7 @@ Promise.all([
 		nextHotkey,
 		nextUserDict,
 		nextWeirpacks,
+		nextLanguage,
 	]) => {
 		lintConfig = nextLintConfig;
 		structuredLintConfig = nextStructuredConfig;
@@ -148,10 +295,17 @@ Promise.all([
 		buttonText = `${nextHotkey.modifiers.join('+')} + ${nextHotkey.key.toUpperCase()}`;
 		userDict = dictToString(nextUserDict.toSorted());
 		weirpacks = nextWeirpacks.toSorted((a, b) => b.installedAt.localeCompare(a.installedAt));
+		applyLanguageState(nextLanguage);
 
 		loaded = true;
 	},
 );
+
+ProtocolClient.getConfiguredDomains()
+	.then((domains) => {
+		configuredDomains = domains;
+	})
+	.catch((error) => console.error('Failed to load site preferences:', error));
 
 /** Converts the content of a text area to viable dictionary values. */
 export function stringToDict(s: string): string[] {
@@ -262,6 +416,12 @@ function updateLintConfig(nextConfig: LintConfig) {
 	lintConfig = nextConfig;
 }
 
+function setShowLanguageBadge(value: boolean): void {
+	if (showLanguageBadge === value) return;
+	showLanguageBadge = value;
+	chrome.storage.local.set({ [SHOW_LANGUAGE_BADGE_KEY]: value });
+}
+
 function setIsolateEnglish(value: boolean): void {
 	if (isolateEnglish === value) return;
 	isolateEnglish = value;
@@ -304,6 +464,75 @@ async function exportEnabledDomainsCSV() {
 		URL.revokeObjectURL(url);
 	} catch (e) {
 		console.error('Failed to export enabled domains JSON:', e);
+	}
+}
+
+async function setDefaultDomainsEnabled(enabled: boolean) {
+	defaultDomainsBusy = true;
+	try {
+		await ProtocolClient.setDefaultDomainsEnabled(enabled);
+		configuredDomains = configuredDomains.map((domain) =>
+			domain.isDefault ? { ...domain, enabled } : domain,
+		);
+	} catch (error) {
+		console.error('Failed to update default sites:', error);
+		configuredDomains = await ProtocolClient.getConfiguredDomains();
+	} finally {
+		defaultDomainsBusy = false;
+	}
+}
+
+async function toggleDefaultDomains(): Promise<void> {
+	await setDefaultDomainsEnabled(!anyDefaultDomainsEnabled);
+}
+
+async function setSiteEnabled(domainName: string, enabled: boolean) {
+	try {
+		await ProtocolClient.setDomainEnabled(domainName, enabled);
+		configuredDomains = configuredDomains.map((domain) =>
+			domain.domain === domainName ? { ...domain, enabled } : domain,
+		);
+	} catch (error) {
+		console.error('Failed to update site preference:', error);
+		configuredDomains = await ProtocolClient.getConfiguredDomains();
+	}
+}
+
+async function resetDomain(domainName: string) {
+	try {
+		await ProtocolClient.resetDomain(domainName);
+		configuredDomains = configuredDomains
+			.map((domain) => {
+				if (domain.domain !== domainName) {
+					return domain;
+				}
+				// Defaults reset to enabled; custom sites leave the list.
+				return domain.isDefault ? { ...domain, enabled: true } : null;
+			})
+			.filter((domain): domain is DomainStatus => domain !== null);
+	} catch (error) {
+		console.error('Failed to reset site preference:', error);
+		configuredDomains = await ProtocolClient.getConfiguredDomains();
+	}
+}
+
+async function resetAllToDefaults(): Promise<void> {
+	if (!confirm('Reset all site preferences to defaults? Custom sites will be removed.')) {
+		return;
+	}
+	defaultDomainsBusy = true;
+	try {
+		await ProtocolClient.setDefaultDomainsEnabled(true);
+		const fresh = await ProtocolClient.getConfiguredDomains();
+		for (const custom of fresh.filter((domain) => !domain.isDefault)) {
+			await ProtocolClient.resetDomain(custom.domain);
+		}
+		configuredDomains = await ProtocolClient.getConfiguredDomains();
+	} catch (error) {
+		console.error('Failed to reset all sites:', error);
+		configuredDomains = await ProtocolClient.getConfiguredDomains();
+	} finally {
+		defaultDomainsBusy = false;
 	}
 }
 
@@ -492,17 +721,122 @@ async function removeWeirpack(id: string) {
         <!-- ══ RIGHT COLUMN: General + Weirpacks ══ -->
         <div id="settings" tabindex="-1" aria-label="Extension settings" role="region" class="min-h-0 min-w-0 space-y-6 outline-none! lg:overflow-y-auto lg:pr-1 [scrollbar-width:thin]">
 
+          <!-- ── LANGUAGE ──────────────────────────── -->
+          <Card class="space-y-4 p-6">
+            <h2 class="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-[#d1d5db]!">Language</h2>
+
+            <div class="flex items-center justify-between gap-4">
+              <div class="flex flex-col">
+                <h3 id="language-label" class="text-base font-semibold">Language to check</h3>
+                <p id="language-desc" class="text-xs text-gray-600 dark:text-[#d1d5db]!">English is built in. Other languages are plugins you add below.</p>
+              </div>
+              <Select
+                size="sm"
+                class="h-9 w-48 shrink-0 outline-none! focus:border-primary! focus:ring-0! focus-visible:ring-2! focus-visible:ring-primary!"
+                value={language}
+                disabled={languageBusy}
+                aria-labelledby="language-label" aria-describedby="language-desc"
+                on:change={(e) => changeLanguage((e.detail.target as HTMLSelectElement).value)}
+              >
+                <option value="en">English</option>
+                {#each installedLanguages as plugin}
+                  <option value={plugin.id}>{plugin.name}</option>
+                {/each}
+              </Select>
+            </div>
+
+            {#each installedLanguages as plugin}
+              <div class="flex items-center justify-between text-sm">
+                <span>
+                  {plugin.name} <span class="text-xs text-gray-600 dark:text-[#d1d5db]!">
+                    ({plugin.id}, version {plugin.version}, {(plugin.size / 1_000_000).toFixed(0)} MB{#if plugin.bundled}, included in the extension{:else if findBundledPlugin(plugin.id)}, replaces the one included in the extension{/if})
+                  </span>
+                </span>
+                {#if !plugin.bundled}
+                  <Button size="xs" color="white" class="cursor-pointer" disabled={languageBusy} on:click={() => deleteLanguage(plugin.id)}>
+                    Remove
+                  </Button>
+                {/if}
+              </div>
+            {/each}
+
+            <div class="space-y-1">
+              <label class="text-sm" for="language-plugin-file">Add a language plugin</label>
+              <input
+                id="language-plugin-file"
+                type="file"
+                accept=".wasm"
+                disabled={languageBusy}
+                onchange={addLanguage}
+              />
+              <p class="text-xs text-gray-600 dark:text-[#d1d5db]!">
+                A file <code>harper-&lt;language&gt;.wasm</code>, from a project in the <a class="text-primary hover:underline" href="https://writewithharper.com/docs/integrations/available-languages" target="_blank" rel="noreferrer">list of language plugins</a>. It stays in this browser and runs locally;
+                your text is never sent anywhere.
+              </p>
+              {#if languageError}
+                <p class="text-xs text-red-600">{languageError}</p>
+              {/if}
+            </div>
+
+            <!-- Show Language Next to the Field -->
+            <div class="flex items-center justify-between gap-4">
+              <div class="flex flex-col">
+                <h3 id="badge-label" class="text-base font-semibold">Show Language Next to the Field</h3>
+                <p id="badge-desc" class="text-xs text-gray-600 dark:text-[#d1d5db]!">With a language plugin installed, show the active language in the corner of the text field you are typing in.</p>
+              </div>
+
+              <div class="h-9 w-48 shrink-0 rounded-lg border border-gray-200 p-1 dark:border-slate-700 dark:bg-slate-900">
+                <div
+                  class="relative flex h-full w-full"
+                  role="radiogroup"
+                  aria-labelledby="badge-label" aria-describedby="badge-desc"
+                >
+                  <div
+                    class="absolute inset-y-0 left-0 w-1/2 rounded-md bg-primary transition-transform duration-300 ease-out motion-reduce:transition-none"
+                    class:translate-x-0={showLanguageBadge}
+                    class:translate-x-full={!showLanguageBadge}
+                  ></div>
+
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={showLanguageBadge}
+                    tabindex={showLanguageBadge ? 0 : -1}
+                    onkeydown={(e) => handleRadioKeydown(e, setShowLanguageBadge)}
+                    class="relative z-10 flex-1 cursor-pointer rounded-md py-1 text-center text-xs font-semibold transition-colors duration-200 motion-reduce:transition-none {showLanguageBadge ? 'text-black' : 'text-gray-500 hover:text-gray-900 dark:text-[#d1d5db]! dark:hover:text-white!'}"
+                    onclick={() => setShowLanguageBadge(true)}
+                  >
+                    On
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={!showLanguageBadge}
+                    tabindex={!showLanguageBadge ? 0 : -1}
+                    onkeydown={(e) => handleRadioKeydown(e, setShowLanguageBadge)}
+                    class="relative z-10 flex-1 cursor-pointer rounded-md py-1 text-center text-xs font-semibold transition-colors duration-200 motion-reduce:transition-none {!showLanguageBadge ? 'text-black' : 'text-gray-500 hover:text-gray-900 dark:text-[#d1d5db]! dark:hover:text-white!'}"
+                    onclick={() => setShowLanguageBadge(false)}
+                  >
+                    Off
+                  </button>
+                </div>
+              </div>
+            </div>
+          </Card>
+
           <!-- ── GENERAL ───────────────────────────── -->
           <Card class="space-y-6 p-6">
             <h2 class="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-[#d1d5db]!">General</h2>
 
             <div class="divide-y divide-gray-100 dark:divide-slate-800/60">
-              <!-- English Dialect -->
+              <!-- Dialect of the language being checked -->
+              {#if language === 'en' || pluginDialects.length > 0}
               <div class="flex items-center justify-between gap-4 py-3.5">
                 <div class="flex flex-col">
-                  <h3 id="dialect-label" class="text-base font-semibold">English Dialect</h3>
-                  <p id="dialect-desc" class="text-xs text-gray-600 dark:text-[#d1d5db]!">Select target spelling and grammar rules.</p>
+                  <h3 id="dialect-label" class="text-base font-semibold">Selected Language's Dialect</h3>
+                  <p id="dialect-desc" class="text-xs text-gray-600 dark:text-[#d1d5db]!">Select target spelling and grammar rules for {languageName}.</p>
                 </div>
+                {#if language === 'en'}
                 <Select
                   size="sm"
                   class="h-9 w-48 shrink-0 outline-none! focus:border-primary! focus:ring-0! focus-visible:ring-2! focus-visible:ring-primary!"
@@ -515,9 +849,24 @@ async function removeWeirpack(id: string) {
                   <option value={Dialect.Canadian}>Canadian English</option>
                   <option value={Dialect.Indian}>Indian English</option>
                 </Select>
+                {:else}
+                <Select
+                  size="sm"
+                  class="h-9 w-48 shrink-0 outline-none! focus:border-primary! focus:ring-0! focus-visible:ring-2! focus-visible:ring-primary!"
+                  value={pluginDialect}
+                  on:change={(e) => changePluginDialect((e.detail.target as HTMLSelectElement).value)}
+              aria-labelledby="dialect-label" aria-describedby="dialect-desc"
+                >
+                  {#each pluginDialects as d (d.id)}
+                    <option value={d.id}>{d.name}</option>
+                  {/each}
+                </Select>
+                {/if}
               </div>
+              {/if}
 
-              <!-- Ignore Non-English Text -->
+              <!-- Ignore Non-English Text: only the English linter can tell what is not English -->
+              {#if language === 'en'}
               <div class="flex items-center justify-between gap-4 py-3.5">
                 <div class="flex flex-col">
                   <h3 id="isolate-label" class="text-base font-semibold">Ignore Non-English Text (Beta)</h3>
@@ -561,6 +910,7 @@ async function removeWeirpack(id: string) {
                   </div>
                 </div>
               </div>
+              {/if}
 
               <!-- Enable on New Sites by Default -->
               <div class="flex items-center justify-between gap-4 py-3.5">
@@ -606,6 +956,77 @@ async function removeWeirpack(id: string) {
                   </div>
                 </div>
               </div>
+
+              <section class="py-3.5">
+                <details bind:open={sitePreferencesOpen} class="space-y-4">
+                  <summary class="cursor-pointer text-base font-semibold">
+                    Site Preferences ({filteredConfiguredDomains.length})
+                  </summary>
+                  <p class="text-xs text-gray-600 dark:text-[#d1d5db]!">
+                    Harper starts on the bundled sites by default. Use the checklist to enable or disable
+                    individual sites, or turn the defaults off and enable them from the popup as you visit
+                    each site. Sites marked Default are bundled; anything else is an explicit setting.
+                  </p>
+                  <Input
+                    bind:value={siteSearch}
+                    aria-label="Search site preferences"
+                    placeholder="Search sites"
+                    size="sm"
+                  />
+                  <div class="flex flex-wrap gap-3">
+                    <Button
+                      size="sm"
+                      disabled={defaultDomainsBusy || configuredDomains.length === 0}
+                      on:click={toggleDefaultDomains}
+                    >
+                      {anyDefaultDomainsEnabled ? 'Disable All Default Sites' : 'Enable All Default Sites'}
+                    </Button>
+                    <Button
+                      size="sm"
+                      color="white"
+                      disabled={defaultDomainsBusy || configuredDomains.length === 0}
+                      on:click={resetAllToDefaults}
+                    >
+                      Reset All to Defaults
+                    </Button>
+                  </div>
+                  <div class="grid max-h-72 grid-cols-1 gap-2 overflow-y-auto pr-3 xl:grid-cols-2">
+                    {#each filteredConfiguredDomains as domain}
+                      <div class="flex items-center justify-between gap-2">
+                        <label class="flex min-w-0 items-center gap-2 text-sm">
+                          <input
+                            type="checkbox"
+                            checked={domain.enabled}
+                            disabled={defaultDomainsBusy}
+                            onchange={(event) =>
+                              setSiteEnabled(domain.domain, (event.currentTarget as HTMLInputElement).checked)}
+                            class="h-4 w-4"
+                          />
+                          <span class="truncate">{domain.domain}</span>
+                          {#if domain.isDefault}
+                            <span class="shrink-0 text-xs text-gray-400 dark:text-gray-500">Default</span>
+                          {/if}
+                        </label>
+                        {#if !domain.isDefault}
+                          <Button
+                            size="xs"
+                            color="white"
+                            disabled={defaultDomainsBusy}
+                            aria-label={`Remove ${domain.domain}`}
+                            on:click={() => resetDomain(domain.domain)}
+                          >
+                            Remove
+                          </Button>
+                        {/if}
+                      </div>
+                    {:else}
+                      <p class="text-xs text-gray-600 dark:text-[#d1d5db]!">
+                        No site preferences match your search.
+                      </p>
+                    {/each}
+                  </div>
+                </details>
+              </section>
 
               <!-- Delay -->
               <div class="flex items-center justify-between gap-4 py-3.5">
@@ -715,15 +1136,37 @@ async function removeWeirpack(id: string) {
                 <h3 class="text-base font-semibold">Ignored suggestions</h3>
                 <p id="ignored-suggestions-desc" class="text-xs text-gray-600 dark:text-[#d1d5db]!">
                   Clear ignored suggestions across all websites. Custom dictionary words and disabled rules will not change.
+                  {#if installedLanguages.length > 0}Each language keeps its own ignored suggestions.{/if}
                 </p>
-                <Button
-                  size="sm"
-                  disabled={clearingIgnoredSuggestions}
-                  aria-describedby="ignored-suggestions-desc"
-                  on:click={clearIgnoredSuggestions}
-                >
-                  {clearingIgnoredSuggestions ? 'Clearing…' : 'Clear ignored suggestions'}
-                </Button>
+                {#if installedLanguages.length > 0}
+                  <div class="flex flex-wrap gap-2">
+                    <Button
+                      size="sm"
+                      disabled={clearingIgnoredSuggestions}
+                      aria-describedby="ignored-suggestions-desc"
+                      on:click={() => clearIgnoredSuggestions(false)}
+                    >
+                      {clearingIgnoredSuggestions ? 'Clearing…' : `Clear for ${currentLanguageName()}`}
+                    </Button>
+                    <Button
+                      size="sm"
+                      disabled={clearingIgnoredSuggestions}
+                      aria-describedby="ignored-suggestions-desc"
+                      on:click={() => clearIgnoredSuggestions(true)}
+                    >
+                      {clearingIgnoredSuggestions ? 'Clearing…' : 'Clear for all languages'}
+                    </Button>
+                  </div>
+                {:else}
+                  <Button
+                    size="sm"
+                    disabled={clearingIgnoredSuggestions}
+                    aria-describedby="ignored-suggestions-desc"
+                    on:click={() => clearIgnoredSuggestions(false)}
+                  >
+                    {clearingIgnoredSuggestions ? 'Clearing…' : 'Clear ignored suggestions'}
+                  </Button>
+                {/if}
                 <p role="status" class="text-xs">{ignoredSuggestionsStatus}</p>
               </div>
 
@@ -731,7 +1174,7 @@ async function removeWeirpack(id: string) {
               <div class="flex flex-col gap-2 py-3.5">
                 <div>
                   <h3 id="dictionary-label" class="text-base font-semibold">User Dictionary</h3>
-                  <p id="dictionary-desc" class="text-xs text-gray-600 dark:text-[#d1d5db]!">Add custom words to ignore (one word per line).</p>
+                  <p id="dictionary-desc" class="text-xs text-gray-600 dark:text-[#d1d5db]!">Add custom words to ignore (one word per line). The words apply to all languages.</p>
                 </div>
                 <Textarea
                   bind:value={userDict}
@@ -754,13 +1197,16 @@ async function removeWeirpack(id: string) {
                 <a href="https://writewithharper.com/docs/weir#Weirpacks" target="_blank" rel="noopener" class="text-primary hover:underline">
                   What is a Weirpack?
                 </a>
+                {#if language !== 'en'}
+                  <br />Weirpacks are rules for English and apply only when English is checked.
+                {/if}
               </p>
 
               <input
                 type="file"
                 accept=".weirpack,application/zip"
                 multiple
-                disabled={weirpackBusy}
+                disabled={weirpackBusy || language !== 'en'}
                 bind:this={fileInputRef}
                 onchange={handleWeirpackUpload}
                 class="hidden"
@@ -769,7 +1215,7 @@ async function removeWeirpack(id: string) {
               <Button
                 size="sm"
                 class="h-9 w-48 shrink-0 cursor-pointer text-xs font-semibold bg-primary! text-black! hover:bg-primary/85! outline-none! focus:outline-none! focus:ring-0! focus-visible:ring-2! focus-visible:ring-primary!"
-                disabled={weirpackBusy}
+                disabled={weirpackBusy || language !== 'en'}
                 on:click={() => fileInputRef?.click()}
               >
                 {weirpackBusy ? 'Uploading...' : 'Browse Weirpacks'}

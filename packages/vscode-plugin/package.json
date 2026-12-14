@@ -2,7 +2,7 @@
 	"name": "harper",
 	"displayName": "Harper - Grammar / Spell Checking",
 	"description": "The grammar checker for developers",
-	"version": "3.0.0",
+	"version": "3.4.0",
 	"private": true,
 	"author": "Elijah Potter",
 	"publisher": "elijah-potter",
@@ -44,6 +44,7 @@
 		"onLanguage:go",
 		"onLanguage:groovy",
 		"onLanguage:haskell",
+		"onLanguage:hcl",
 		"onLanguage:html",
 		"onLanguage:ink",
 		"onLanguage:java",
@@ -71,6 +72,8 @@
 		"onLanguage:shellscript",
 		"onLanguage:solidity",
 		"onLanguage:swift",
+		"onLanguage:terraform",
+		"onLanguage:terraform-vars",
 		"onLanguage:tex",
 		"onLanguage:latex",
 		"onLanguage:toml",
@@ -136,6 +139,24 @@
 					"default": "American",
 					"description": "Set which dialect of English Harper should expect."
 				},
+				"harper.language": {
+					"scope": "resource",
+					"type": "string",
+					"default": "auto",
+					"description": "The language to check. `auto` (the default) uses an installed language plugin when the text is written in its language, and English otherwise. `en` is English; any other value names a language plugin `harper-<language>.wasm` in the plugin directory, by its id or a name it answers to (`harper-cli plugin list` shows them)."
+				},
+				"harper.fallbackLanguage": {
+					"scope": "resource",
+					"type": "string",
+					"default": "en",
+					"description": "With `harper.language` set to `auto`, the language of a document that is too short to tell its language (fewer than ten words) and has not been checked in another language yet: `en`, or a language plugin by its id or a name it answers to."
+				},
+				"harper.pluginDirectory": {
+					"scope": "machine",
+					"type": "string",
+					"default": "",
+					"description": "Where `harper-ls` looks for language plugins. Empty means the default, `<config dir>/harper/plugins`. Only user settings can change it, so that a workspace cannot make Harper load plugins it ships."
+				},
 				"harper.diagnosticSeverity": {
 					"scope": "resource",
 					"type": "string",
@@ -186,6 +207,12 @@
 					"type": "string",
 					"description": "Optional path to a workspace-local dictionary file to use."
 				},
+				"harper.linters.ABitOfPlural": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Flags `a bit of` used with plural nouns."
+				},
 				"harper.linters.ACoupleMore": {
 					"scope": "resource",
 					"type": "boolean",
@@ -208,7 +235,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Corrects `a mean to an end` to `a means to an end`"
+					"description": "Corrects `a mean to an end` to `a means to an end`."
 				},
 				"harper.linters.AOkHyphen": {
 					"scope": "resource",
@@ -220,7 +247,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Finds and corrects common mistakes between 'a part' and 'apart'"
+					"description": "Finds and corrects common mistakes between 'a part' and 'apart'."
 				},
 				"harper.linters.ASomeTime": {
 					"scope": "resource",
@@ -250,7 +277,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Corrects `accuse for` to `accuse of`."
+					"description": "Corrects `accuse for/as` to `accuse of`."
 				},
 				"harper.linters.AdNauseam": {
 					"scope": "resource",
@@ -330,11 +357,23 @@
 					"default": true,
 					"description": "Corrects `a kimbo` to `akimbo`."
 				},
+				"harper.linters.AkinTo": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Corrects `akin of` to `akin to`."
+				},
 				"harper.linters.Albeit": {
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
 					"description": "Corrects this expression to the standard `albeit`."
+				},
+				"harper.linters.Alienate": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Suggests changing `alienize`/`alienise` to the more standard `alienate`."
 				},
 				"harper.linters.AllHellBreakLoose": {
 					"scope": "resource",
@@ -359,6 +398,12 @@
 					"type": "boolean",
 					"default": true,
 					"description": "Flags `all ready` when it precedes an adjective so the adverb `already` can take its place."
+				},
+				"harper.linters.AllThatsAre": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Looks for agreement errors after `all that is` or `all that's`."
 				},
 				"harper.linters.AllThough": {
 					"scope": "resource",
@@ -418,7 +463,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Corrects `amounts for` to either `amounts to` or `accounts for`"
+					"description": "Corrects `amounts for` to either `amounts to` or `accounts for`."
 				},
 				"harper.linters.AnA": {
 					"scope": "resource",
@@ -431,6 +476,12 @@
 					"type": "boolean",
 					"default": true,
 					"description": "Corrects `an another` and `a another`."
+				},
+				"harper.linters.AnArmAndALeg": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Corrects wrong variants of the idiom `an arm and a leg`."
 				},
 				"harper.linters.AnalogAcousticBike": {
 					"scope": "resource",
@@ -762,6 +813,12 @@
 					"default": true,
 					"description": "Corrects `backhand compliment` to `backhanded compliment`."
 				},
+				"harper.linters.BacklashBackslash": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "A collection of linters that can be run as one."
+				},
 				"harper.linters.Backplane": {
 					"scope": "resource",
 					"type": "boolean",
@@ -821,6 +878,12 @@
 					"type": "boolean",
 					"default": true,
 					"description": "Changes `baited breath` to the correct `bated breath`."
+				},
+				"harper.linters.BeAgree": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "A collection of linters that can be run as one."
 				},
 				"harper.linters.BeAllowed": {
 					"scope": "resource",
@@ -900,11 +963,17 @@
 					"default": true,
 					"description": "Corrects `besides the point` to `beside the point`."
 				},
+				"harper.linters.BesidesFor": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Replaces nonstandard `besides for` or `beside for` with `besides`, `except for`, or `other than`."
+				},
 				"harper.linters.BestOfAllTime": {
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Checks for nonstandard `of all times` in superlatives instead of singular `time`"
+					"description": "Checks for nonstandard `of all times` in superlatives instead of singular `time`."
 				},
 				"harper.linters.BestRegards": {
 					"scope": "resource",
@@ -1007,6 +1076,12 @@
 					"type": "boolean",
 					"default": true,
 					"description": "Corrects `by extent` to `by extension`."
+				},
+				"harper.linters.ByHand": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Corrects `by hands` to `by hand`, as `by hand` is the standard phrase for manual construction."
 				},
 				"harper.linters.ByOnesOwn": {
 					"scope": "resource",
@@ -1182,6 +1257,12 @@
 					"default": true,
 					"description": "Corrects `close-nit` and `tight-nit` to `close-knit` and `tight-knit`."
 				},
+				"harper.linters.CloudOnesJudgement": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Corrects the malapropism `clown one's judgement` to `cloud one's judgement`."
+				},
 				"harper.linters.CodeInWriteIn": {
 					"scope": "resource",
 					"type": "boolean",
@@ -1212,6 +1293,12 @@
 					"default": true,
 					"description": "Suggests replacing the nonstandard verb `combinate` with the standard `combine`."
 				},
+				"harper.linters.ComeAcross": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Corrects common errors in `come across`."
+				},
 				"harper.linters.ComfortableWith": {
 					"scope": "resource",
 					"type": "boolean",
@@ -1240,7 +1327,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Corrects `compete over each other` to `compete with each other`"
+					"description": "Corrects `compete over each other` to `compete with each other`."
 				},
 				"harper.linters.ComplainAsNoun": {
 					"scope": "resource",
@@ -1306,7 +1393,13 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Attempts to detect when `convenient store` is mistake for `convenience store`."
+					"description": "Attempts to detect when `convenient store` is mistaken for `convenience store`."
+				},
+				"harper.linters.CoolCalmCollected": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Corrects the malapropism `cool, calm, and collective` to use the correct `collected`."
 				},
 				"harper.linters.Copyright": {
 					"scope": "resource",
@@ -1446,6 +1539,12 @@
 					"default": true,
 					"description": "Corrects `deny` when used with `offer` to `decline` or `reject`."
 				},
+				"harper.linters.DependOf": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Corrects the wrong preposition in `depend of`."
+				},
 				"harper.linters.Dereference": {
 					"scope": "resource",
 					"type": "boolean",
@@ -1469,6 +1568,12 @@
 					"type": "boolean",
 					"default": true,
 					"description": "Corrects the misuse of `despite of` and suggests the proper alternatives `despite` or `in spite of`."
+				},
+				"harper.linters.DespiteSubject": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Flags incorrect usage of the preposition `despite` when it is mistakenly used as a conjunction introducing a subjective clause (e.g., `despite I tried` instead of `although I tried`, `despite trying`, or `despite the fact that I tried`)."
 				},
 				"harper.linters.Devops": {
 					"scope": "resource",
@@ -1554,6 +1659,12 @@
 					"default": true,
 					"description": "Tries to correct typos of `dose` to `does`."
 				},
+				"harper.linters.DoinToDoing": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Corrects `doin` to `doing`."
+				},
 				"harper.linters.DontCan": {
 					"scope": "resource",
 					"type": "boolean",
@@ -1578,6 +1689,12 @@
 					"default": true,
 					"description": "Encourages hyphenating `double-click` and its inflections."
 				},
+				"harper.linters.DoubleDown": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Corrects `dabble down` to `double down`."
+				},
 				"harper.linters.DoubleEdgedSword": {
 					"scope": "resource",
 					"type": "boolean",
@@ -1595,6 +1712,12 @@
 					"type": "boolean",
 					"default": true,
 					"description": "Replaces the determiner `no` with `any` when it follows the auxiliary `didn't/did not` plus a main verb (e.g., have, need, want, make, take, get) so the clause contains only one negation."
+				},
+				"harper.linters.DoublePossessiveNounPhrase": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Detects redundant possessive constructions like `my latter half of my book`."
 				},
 				"harper.linters.DueDiligence": {
 					"scope": "resource",
@@ -1848,6 +1971,12 @@
 					"default": true,
 					"description": "Expands the abbreviation `govt` or `govt.` to the full word `government` for clarity."
 				},
+				"harper.linters.ExpandIme": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Expands the abbreviation `ime` to the full phrase `in my experience` for clarity."
+				},
 				"harper.linters.ExpandLegitimate": {
 					"scope": "resource",
 					"type": "boolean",
@@ -1968,6 +2097,12 @@
 					"default": true,
 					"description": "Expands an initialism."
 				},
+				"harper.linters.ExplainMe": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "A collection of linters that can be run as one."
+				},
 				"harper.linters.ExplanationMark": {
 					"scope": "resource",
 					"type": "boolean",
@@ -1998,6 +2133,12 @@
 					"default": true,
 					"description": "Flags redundant usage of `below` after fall distances."
 				},
+				"harper.linters.Fanfare": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Looks for incorrect spacing inside the closed compound `fanfare`."
+				},
 				"harper.linters.FarAndFewBetween": {
 					"scope": "resource",
 					"type": "boolean",
@@ -2008,7 +2149,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Flags misuse of `far be it` and suggests using `from` when it is followed by `for`"
+					"description": "Flags misuse of `far be it` and suggests using `from` when it is followed by `for`."
 				},
 				"harper.linters.FascinatedBy": {
 					"scope": "resource",
@@ -2256,6 +2397,12 @@
 					"default": true,
 					"description": "Corrects `fussy logic` to `fuzzy logic`."
 				},
+				"harper.linters.GetAccessAt": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Flags `get access at` and suggests replacing `at` with `to`."
+				},
 				"harper.linters.GetPassGoPass": {
 					"scope": "resource",
 					"type": "boolean",
@@ -2290,7 +2437,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Flags 'go so far to' when it should be 'go so far as to' to express going beyond expectations"
+					"description": "Flags 'go so far to' when it should be 'go so far as to' to express going beyond expectations."
 				},
 				"harper.linters.GoToSleep": {
 					"scope": "resource",
@@ -2466,11 +2613,17 @@
 					"default": true,
 					"description": "Looks for incorrect spacing inside the closed compound `henceforth`."
 				},
+				"harper.linters.HereAreACollection": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Enforces singular verb agreement for collective noun phrases like `a list of` or `a bunch of`."
+				},
 				"harper.linters.Hereby": {
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "`Here by` in some contexts should be `hereby`"
+					"description": "`Here by` in some contexts should be `hereby`."
 				},
 				"harper.linters.HiddenIn": {
 					"scope": "resource",
@@ -2501,6 +2654,12 @@
 					"type": "boolean",
 					"default": true,
 					"description": "When referring to holidays, make sure to treat them as a proper noun."
+				},
+				"harper.linters.HolyGrail": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Corrects misspellings of `holy grail`."
 				},
 				"harper.linters.HolyWar": {
 					"scope": "resource",
@@ -3006,6 +3165,12 @@
 					"default": true,
 					"description": "Looks for incorrect spacing inside the closed compound `keystrokes`."
 				},
+				"harper.linters.KidFriendly": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "In English, when a noun acts as an adjective in a compound modifier, it remains in its singular form (e.g., `kid-friendly`, not `kids-friendly`)."
+				},
 				"harper.linters.KindOf": {
 					"scope": "resource",
 					"type": "boolean",
@@ -3198,6 +3363,12 @@
 					"default": true,
 					"description": "Fixes nonstandard uses of `little known`."
 				},
+				"harper.linters.LittleToNo": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Converts the clunky or unidiomatic phrase `no to little` into the standard English idiom `little to no`."
+				},
 				"harper.linters.LongSentences": {
 					"scope": "resource",
 					"type": "boolean",
@@ -3214,7 +3385,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Corrects `look one's nose down` to `look down one's nose`"
+					"description": "Corrects `look one's nose down` to `look down one's nose`."
 				},
 				"harper.linters.LookForwardTo": {
 					"scope": "resource",
@@ -3275,6 +3446,12 @@
 					"type": "boolean",
 					"default": true,
 					"description": "Corrects `make senses` to `make sense`."
+				},
+				"harper.linters.MakeTheMostOf": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Removes redundant `out` in `make the most out of`."
 				},
 				"harper.linters.MakeupCompoundNoun": {
 					"scope": "resource",
@@ -3359,6 +3536,12 @@
 					"type": "boolean",
 					"default": true,
 					"description": "Detects likely missing determiners in common request phrases and offers to insert one where necessary."
+				},
+				"harper.linters.MissingIndefiniteArticle": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": false,
+					"description": "Suggests missing `a` or `an` before singular count noun phrases in subjects, verb complements, and prepositional objects. Skips mass nouns, plurals, proper nouns, and common bare roles."
 				},
 				"harper.linters.MissingPreposition": {
 					"scope": "resource",
@@ -3472,7 +3655,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Corrects `most number` and `most amount`"
+					"description": "Corrects `most number` and `most amount`."
 				},
 				"harper.linters.MostOfTheTimes": {
 					"scope": "resource",
@@ -3526,7 +3709,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Corrects `nail on the coffin` to `nail in the coffin`"
+					"description": "Corrects `nail on the coffin` to `nail in the coffin`."
 				},
 				"harper.linters.NailOnTheHead": {
 					"scope": "resource",
@@ -3610,7 +3793,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "No match for"
+					"description": "Corrects the idiom `no match for` using the wrong preposition."
 				},
 				"harper.linters.NoOxfordComma": {
 					"scope": "resource",
@@ -3682,13 +3865,13 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Corrects `not only it is` to `not only is it`"
+					"description": "Corrects `not only it is` to `not only is it`."
 				},
 				"harper.linters.NotTo": {
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Corrects `no to` to `not to`, ensuring proper negation."
+					"description": "Corrects `no to` to `not to` before a verb, as in `try no to laugh`."
 				},
 				"harper.linters.NotablePlaces": {
 					"scope": "resource",
@@ -3713,6 +3896,12 @@
 					"type": "boolean",
 					"default": true,
 					"description": "Handles common confusions between related nouns and verbs (e.g., 'advice/advise', 'breath/breathe')"
+				},
+				"harper.linters.NounVerbSpelling": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Outside American English, some nouns and verbs that sound alike are spelled differently, such as the noun `licence` and the verb `license`, `practice` and `practise`, or `tyre` and `tire`."
 				},
 				"harper.linters.NowKnownAs": {
 					"scope": "resource",
@@ -3754,7 +3943,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Ensures valid prepositions are used with `obsess`"
+					"description": "Ensures valid prepositions are used with `obsess`."
 				},
 				"harper.linters.OceansAndSeas": {
 					"scope": "resource",
@@ -3767,6 +3956,12 @@
 					"type": "boolean",
 					"default": true,
 					"description": "Corrects common mistaken forms of `of course`, including `of curse`, `off course`, and `ofcourse`, while ignoring valid phrases like `kind of curse`."
+				},
+				"harper.linters.OfOff": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Looks for instances of `off` that might be typos for `of`."
 				},
 				"harper.linters.OffLimits": {
 					"scope": "resource",
@@ -3892,7 +4087,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Corrects 'one of the [singular]' to 'one of the [plural]'"
+					"description": "Corrects 'one of the [singular]' to 'one of the [plural]'."
 				},
 				"harper.linters.OnesOwnAccord": {
 					"scope": "resource",
@@ -3916,7 +4111,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Corrects using `open` instead of `turn on` or `switch on`"
+					"description": "Corrects using `open` instead of `turn on` or `switch on`."
 				},
 				"harper.linters.OperatingSystem": {
 					"scope": "resource",
@@ -4132,7 +4327,13 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Flags plural decades erroneously using an apostrophe before the `s`"
+					"description": "Flags plural decades erroneously using an apostrophe before the `s`."
+				},
+				"harper.linters.PluralSubjectSeems": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Ensures plural subjects agree with the verb `seem`."
 				},
 				"harper.linters.PluralWrongWordOfPhrase": {
 					"scope": "resource",
@@ -4193,6 +4394,18 @@
 					"type": "boolean",
 					"default": true,
 					"description": "Corrects `preying mantis` to `praying mantis`, ensuring accurate reference to the insect’s characteristic pose."
+				},
+				"harper.linters.PreferIse": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "In British, Australian and Indian English, suggests `-ise` and `-yse` spellings, such as `organise` and `analyse`. Has no effect in American or Canadian English."
+				},
+				"harper.linters.PreferIze": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": false,
+					"description": "In British, Australian and Indian English, suggests Oxford spelling: `-ize` spellings such as `organize`, but `-yse` spellings such as `analyse`. Has no effect in American or Canadian English."
 				},
 				"harper.linters.PreferPleaded": {
 					"scope": "resource",
@@ -4288,13 +4501,19 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Detects missing `of` after the quantifier “a couple” when it precedes a plural noun"
+					"description": "Detects missing `of` after the quantifier “a couple” when it precedes a plural noun."
 				},
 				"harper.linters.QuantifierNumeralConflict": {
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Detects quantifier-numeral conflicts"
+					"description": "Detects quantifier-numeral conflicts."
+				},
+				"harper.linters.QuestionVerbAgreement": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "A collection of linters that can be run as one."
 				},
 				"harper.linters.QuiteMany": {
 					"scope": "resource",
@@ -4313,6 +4532,18 @@
 					"type": "boolean",
 					"default": true,
 					"description": "Checks that quotation marks are preceded or succeeded by whitespace."
+				},
+				"harper.linters.QuotedAsSaying": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Corrects misconstructions like `quoted of saying` to `quoted as saying`."
+				},
+				"harper.linters.RackOnesBrain": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Checks for improper uses of `wrack` or `wreck` instead of `rack` in the idiom `rack one's brain`."
 				},
 				"harper.linters.RainbowColoredHyphen": {
 					"scope": "resource",
@@ -4432,7 +4663,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Regionalisms"
+					"description": "Corrects regionalisms not used in the document's dialect of English."
 				},
 				"harper.linters.RegularIrregulars": {
 					"scope": "resource",
@@ -4498,7 +4729,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Corrects the nonstandard phrase `rise the ranks` to the standard `rise through the ranks` or `rise from the ranks`"
+					"description": "Corrects the nonstandard phrase `rise the ranks` to the standard `rise through the ranks` or `rise from the ranks`."
 				},
 				"harper.linters.RoadMap": {
 					"scope": "resource",
@@ -4517,6 +4748,12 @@
 					"type": "boolean",
 					"default": true,
 					"description": "Encourages hyphenating the past tense of `roller-skate`."
+				},
+				"harper.linters.Roundabout": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Looks for incorrect spacing inside the closed compound `roundabout`."
 				},
 				"harper.linters.RulesOfThumb": {
 					"scope": "resource",
@@ -4542,6 +4779,12 @@
 					"default": true,
 					"description": "Corrects the incorrect phrase `same then` to the standard `same as`."
 				},
+				"harper.linters.SameSimilarWay": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "A collection of linters that can be run as one."
+				},
 				"harper.linters.SaveToSafe": {
 					"scope": "resource",
 					"type": "boolean",
@@ -4560,11 +4803,23 @@
 					"default": true,
 					"description": "Corrects `scape goat` to `scapegoat`, which is the proper term for a person blamed for others' failures."
 				},
+				"harper.linters.ScaredOf": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Fixes `scared about` to `scared of`, using the standard preposition."
+				},
 				"harper.linters.SeamToSeem": {
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
 					"description": "Corrects `seam` to `seem` when used as a verb meaning `to appear` or `to give the impression`."
+				},
+				"harper.linters.SeemsLikeAdjective": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Detects verbs of perception redundantly followed by `like` when used with an adjective."
 				},
 				"harper.linters.SeizeControlOf": {
 					"scope": "resource",
@@ -4750,13 +5005,19 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Correct `sort after` to `sought after`"
+					"description": "Correct `sort after` to `sought after`."
 				},
 				"harper.linters.Spaces": {
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
 					"description": "Words should be separated by at most one space."
+				},
+				"harper.linters.SpareNoExpense": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Corrects `spare no expenses` to `spare no expense`."
 				},
 				"harper.linters.SpecialAttention": {
 					"scope": "resource",
@@ -4830,6 +5091,12 @@
 					"default": true,
 					"description": "Detects incorrect usage of `strike of luck` and suggests `stroke of luck` as the correct phrase."
 				},
+				"harper.linters.StriveFor": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Corrects `strive to` to `strive for` when not followed by a verb."
+				},
 				"harper.linters.SubjectAndObjectPronoun": {
 					"scope": "resource",
 					"type": "boolean",
@@ -4859,6 +5126,12 @@
 					"type": "boolean",
 					"default": true,
 					"description": "Corrects `suffice to say` to `suffice it to say`."
+				},
+				"harper.linters.SufficientEnough": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Corrects redundant `sufficient enough` to either `sufficient` or `enough`."
 				},
 				"harper.linters.SummarySummery": {
 					"scope": "resource",
@@ -4920,6 +5193,18 @@
 					"default": true,
 					"description": "Expands an initialism."
 				},
+				"harper.linters.TenantTenet": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "A collection of linters that can be run as one."
+				},
+				"harper.linters.TendTo": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "A collection of linters that can be run as one."
+				},
 				"harper.linters.Tenfold": {
 					"scope": "resource",
 					"type": "boolean",
@@ -4960,7 +5245,13 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Fixes especially common misspellings of the word `the`"
+					"description": "Fixes especially common misspellings of the word `the`."
+				},
+				"harper.linters.TheAllThe": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Fixes redundant double `the` in `the all the`."
 				},
 				"harper.linters.TheAnother": {
 					"scope": "resource",
@@ -5002,7 +5293,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Corrects `the point for` to `the point of`"
+					"description": "Corrects `the point for` to `the point of`."
 				},
 				"harper.linters.TheProperNounPossessive": {
 					"scope": "resource",
@@ -5010,11 +5301,11 @@
 					"default": true,
 					"description": "Checks for redundant `the` before possessive proper noun such as `The London's population`."
 				},
-				"harper.linters.TheTheToThatThe": {
+				"harper.linters.TheSame": {
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Corrects `the the` to `that the` or to a single `the`."
+					"description": "Fixes `he` when it's a typo of `the`."
 				},
 				"harper.linters.TheWhetherWeather": {
 					"scope": "resource",
@@ -5040,6 +5331,12 @@
 					"default": true,
 					"description": "Corrects `their self` and `their selves` to `themself` and `themselves`."
 				},
+				"harper.linters.Themselves": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Corrects `themself` to `themselves`."
+				},
 				"harper.linters.ThenThan": {
 					"scope": "resource",
 					"type": "boolean",
@@ -5062,7 +5359,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Checks for `is there` and its variants agreeing with singular vs plural subjects"
+					"description": "Checks for `is there` and its variants agreeing with singular vs plural subjects."
 				},
 				"harper.linters.ThereMissingIsClause": {
 					"scope": "resource",
@@ -5152,7 +5449,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Checks that the parts of `this/these type(s) of thing(s)` agree in grammatical number"
+					"description": "Checks that the parts of `this/these type(s) of thing(s)` agree in grammatical number."
 				},
 				"harper.linters.ThoughThought": {
 					"scope": "resource",
@@ -5188,7 +5485,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Corrects wrong or nonstandard variants of the idiom 'to throw the baby out with the bathwater'"
+					"description": "Corrects wrong or nonstandard variants of the idiom 'to throw the baby out with the bathwater'."
 				},
 				"harper.linters.ThrowRubbish": {
 					"scope": "resource",
@@ -5310,6 +5607,12 @@
 					"default": true,
 					"description": "Corrects `too` used instead of `to`."
 				},
+				"harper.linters.TopDollar": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Corrects `top dollars` to the idiomatic `top dollar`."
+				},
 				"harper.linters.ToteTout": {
 					"scope": "resource",
 					"type": "boolean",
@@ -5374,7 +5677,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Corrects `try out one’s luck` to `try one’s luck`"
+					"description": "Corrects `try out one’s luck` to `try one’s luck`."
 				},
 				"harper.linters.TuffEnough": {
 					"scope": "resource",
@@ -5405,6 +5708,12 @@
 					"type": "boolean",
 					"default": true,
 					"description": "Quotation marks should always be closed. Unpaired quotation marks are a hallmark of sloppy work."
+				},
+				"harper.linters.UnderThreat": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Corrects `in threat` to `under threat` for standard idiomatic usage."
 				},
 				"harper.linters.Underclock": {
 					"scope": "resource",
@@ -5568,6 +5877,18 @@
 					"default": true,
 					"description": "Replaces the preposition `to` with the adverb `too` after `way` when followed by an adjective (e.g. `way too fast`)"
 				},
+				"harper.linters.WayWithWhich": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Suggests removing the redundant `with which` from `way with which`."
+				},
+				"harper.linters.WeSeeUs": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Looks for the common Germanic phrase `we see us` and suggests `we see each other` as a replacement."
+				},
 				"harper.linters.WebScraping": {
 					"scope": "resource",
 					"type": "boolean",
@@ -5603,6 +5924,18 @@
 					"type": "boolean",
 					"default": true,
 					"description": "Detects mixing up `were` and `where`."
+				},
+				"harper.linters.Whatsoever": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Looks for incorrect spacing inside the closed compound `whatsoever`."
+				},
+				"harper.linters.Whenever": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Looks for incorrect spacing inside the closed compound `whenever`."
 				},
 				"harper.linters.Whereas": {
 					"scope": "resource",
@@ -5662,7 +5995,7 @@
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
-					"description": "Flags wrong verb forms after `will` or `shall`"
+					"description": "Flags wrong verb forms after `will` or `shall`."
 				},
 				"harper.linters.WinPrize": {
 					"scope": "resource",
@@ -5795,6 +6128,12 @@
 					"type": "boolean",
 					"default": true,
 					"description": "Catches cases where a predicate adjective follows `your`, `yr`, `ur`, or `ya` and suggests the proper contraction so the sentence states how someone is feeling or behaving."
+				},
+				"harper.linters.YourPredicativeAdverb": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Catches cases where an intensifying adverb and a predicate adjective follow `your`, `yr`, `ur`, or `ya` (for example `your probably right`) and suggests the proper contraction. Intensifiers are a closed list of sentence adverbs; attributive uses that need a following noun (for example `your probably best option`) are out of scope of this list."
 				},
 				"harper.linters.Yourself": {
 					"scope": "resource",

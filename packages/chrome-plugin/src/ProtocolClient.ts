@@ -1,7 +1,20 @@
-import type { Dialect, LintConfig, LintOptions, StructuredLintConfig } from 'harper.js';
+import type {
+	Dialect,
+	LintConfig,
+	LintOptions,
+	PluginDialectInfo,
+	StructuredLintConfig,
+} from 'harper.js';
 import type { UnpackedLintGroups } from 'lint-framework';
 import { LRUCache } from 'lru-cache';
-import type { ActivationKey, Hotkey, WeirpackMeta } from './protocol';
+import type { InstalledPlugin } from './pluginStore';
+import type {
+	ActivationKey,
+	DomainStatus,
+	Hotkey,
+	SetDomainStatusResponse,
+	WeirpackMeta,
+} from './protocol';
 
 export default class ProtocolClient {
 	private static readonly lintCache = new LRUCache<string, Promise<UnpackedLintGroups>>({
@@ -38,6 +51,11 @@ export default class ProtocolClient {
 		return p;
 	}
 
+	/** Forget cached lint results, because a setting that changes them was updated. */
+	public static clearLintCache(): void {
+		this.lintCache.clear();
+	}
+
 	public static async getLintConfig(): Promise<LintConfig> {
 		return (await chrome.runtime.sendMessage({ kind: 'getConfig' })).config;
 	}
@@ -66,7 +84,31 @@ export default class ProtocolClient {
 	}
 
 	public static async setDialect(dialect: Dialect): Promise<void> {
+		this.lintCache.clear();
 		await chrome.runtime.sendMessage({ kind: 'setDialect', dialect });
+	}
+
+	/** The language being checked (`en` or a plugin id) and the language plugins installed. */
+	public static async getLanguage(): Promise<{
+		language: string;
+		installed: InstalledPlugin[];
+		dialects: PluginDialectInfo[];
+		dialect: string | null;
+	}> {
+		const { language, installed, dialects, dialect } = await chrome.runtime.sendMessage({
+			kind: 'getLanguage',
+		});
+		return { language, installed, dialects: dialects ?? [], dialect: dialect ?? null };
+	}
+
+	public static async setPluginDialect(dialect: string): Promise<void> {
+		this.lintCache.clear();
+		await chrome.runtime.sendMessage({ kind: 'setPluginDialect', dialect });
+	}
+
+	public static async setLanguage(language: string): Promise<void> {
+		this.lintCache.clear();
+		await chrome.runtime.sendMessage({ kind: 'setLanguage', language });
 	}
 
 	public static async getIsolateEnglish(): Promise<boolean> {
@@ -97,7 +139,6 @@ export default class ProtocolClient {
 	}
 
 	public static async getDomainEnabled(domain: string): Promise<boolean> {
-		this.lintCache.clear();
 		return (await chrome.runtime.sendMessage({ kind: 'getDomainStatus', domain })).enabled;
 	}
 
@@ -110,16 +151,33 @@ export default class ProtocolClient {
 		enabled: boolean,
 		overrideValue = true,
 	): Promise<void> {
-		await chrome.runtime.sendMessage({
+		const response = (await chrome.runtime.sendMessage({
 			kind: 'setDomainStatus',
 			enabled,
 			domain,
 			overrideValue,
-		});
+		})) as SetDomainStatusResponse;
+
+		if (response.changed) {
+			this.lintCache.clear();
+		}
+	}
+
+	public static async getConfiguredDomains(): Promise<DomainStatus[]> {
+		return (await chrome.runtime.sendMessage({ kind: 'getConfiguredDomains' })).domains;
+	}
+
+	public static async setDefaultDomainsEnabled(enabled: boolean): Promise<void> {
+		this.lintCache.clear();
+		await chrome.runtime.sendMessage({ kind: 'setDefaultDomainsStatus', enabled });
+	}
+
+	public static async resetDomain(domain: string): Promise<void> {
+		this.lintCache.clear();
+		await chrome.runtime.sendMessage({ kind: 'resetDomain', domain });
 	}
 
 	public static async getDefaultEnabled(): Promise<boolean> {
-		this.lintCache.clear();
 		return (await chrome.runtime.sendMessage({ kind: 'getDefaultStatus' })).enabled;
 	}
 
@@ -128,6 +186,7 @@ export default class ProtocolClient {
 	}
 
 	public static async setDefaultEnabled(enabled: boolean): Promise<void> {
+		this.lintCache.clear();
 		await chrome.runtime.sendMessage({ kind: 'setDefaultStatus', enabled });
 	}
 
@@ -178,9 +237,12 @@ export default class ProtocolClient {
 		await chrome.runtime.sendMessage({ kind: 'setReviewed', reviewed });
 	}
 
-	/** Clear and persist ignored suggestions for all websites. Open pages may need a reload. */
-	public static async clearIgnoredLints(): Promise<void> {
-		const response = await chrome.runtime.sendMessage({ kind: 'clearIgnoredLints' });
+	/**
+	 * Clear and persist ignored suggestions for all websites, in the current language or in every
+	 * language. Open pages may need a reload.
+	 */
+	public static async clearIgnoredLints(allLanguages = false): Promise<void> {
+		const response = await chrome.runtime.sendMessage({ kind: 'clearIgnoredLints', allLanguages });
 		if (response?.kind !== 'clearIgnoredLints' || !response.success) {
 			throw new Error('Could not clear ignored suggestions. Please try again.');
 		}
@@ -222,11 +284,14 @@ export default class ProtocolClient {
 
 	public static async addWeirpack(filename: string, bytes: Uint8Array): Promise<void> {
 		this.lintCache.clear();
-		await chrome.runtime.sendMessage({
+		const response = await chrome.runtime.sendMessage({
 			kind: 'addWeirpack',
 			filename,
 			bytes: Array.from(bytes),
 		});
+		if (response?.error) {
+			throw new Error(response.error);
+		}
 	}
 
 	public static async removeWeirpack(id: string): Promise<void> {

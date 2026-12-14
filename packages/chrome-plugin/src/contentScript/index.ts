@@ -10,6 +10,7 @@ import isSubstack from '../isSubstack';
 import isWordPress from '../isWordPress';
 import ProtocolClient from '../ProtocolClient';
 import { createGoogleDocsBridgeSync, isGoogleDocsPage } from './googleDocs';
+import { startLanguageBadge } from './languageBadge';
 
 if (isWordPress() || isSubstack()) {
 	ProtocolClient.setDomainEnabled(window.location.hostname, true, false);
@@ -43,6 +44,56 @@ ProtocolClient.getOpenSuggestionsOnHover()
 	.catch((error) => console.error('Failed to load suggestion hover setting:', error));
 
 const syncGoogleDocsBridge = createGoogleDocsBridgeSync(fw);
+
+/** Stored settings that change which lints the background returns for the same text. */
+const LINT_SETTING_KEYS = [
+	'dialect',
+	'ignoredLints',
+	'isolateEnglish',
+	'language',
+	'lintConfig',
+	'userDictionary',
+	'weirpacks',
+];
+
+/** A language plugin keeps its own copy of some settings under `<name>:<language>`. */
+function isLintSettingKey(key: string): boolean {
+	return LINT_SETTING_KEYS.includes(key.split(':')[0]);
+}
+
+// Settings are usually changed on the options page, which clears its own lint cache, not this one.
+// Without this, unchanged text here would keep its old lints until the cache entry expires.
+chrome.storage.onChanged.addListener((changes, areaName) => {
+	if (areaName === 'local' && Object.keys(changes).some(isLintSettingKey)) {
+		ProtocolClient.clearLintCache();
+		fw.update();
+	}
+});
+
+if (!isGoogleDocsPage()) {
+	startLanguageBadge(
+		async () => {
+			const { language, installed } = await ProtocolClient.getLanguage();
+			// With English only there is no choice to show.
+			if (installed.length === 0) {
+				return { code: '', label: '' };
+			}
+			const plugin = installed.find((p) => p.id === language);
+			return {
+				code: language.toUpperCase(),
+				label: language === 'en' ? 'English' : (plugin?.name ?? language),
+			};
+		},
+		// Not ProtocolClient.getDomainEnabled(): that also clears the lint cache, on every focus.
+		async () =>
+			(
+				await chrome.runtime.sendMessage({
+					kind: 'getDomainStatus',
+					domain: window.location.hostname,
+				})
+			).enabled,
+	);
+}
 
 function padWithContext(source: string, start: number, end: number, contextLength: number): string {
 	const normalizedStart = Math.max(0, Math.min(start, source.length));
@@ -213,7 +264,14 @@ function scan() {
 		const seenBlockContainers = new Set<Element>();
 
 		for (const leaf of leafs) {
-			if (leaf.parentElement?.closest('[contenteditable="false"],[disabled],[readonly]') != null) {
+			// Use `isContentEditable` rather than `closest('[contenteditable="false"]')`: editors
+			// such as the non-iframed block editor put editable blocks inside a non-editable wrapper.
+			const leafElement = leaf instanceof Element ? leaf : leaf.parentElement;
+			if (
+				!(leafElement instanceof HTMLElement) ||
+				!leafElement.isContentEditable ||
+				leafElement.closest('[disabled],[readonly]') != null
+			) {
 				continue;
 			}
 
@@ -230,6 +288,16 @@ function scan() {
 			}
 
 			fw.addTarget(blockContainer);
+		}
+
+		// An empty editor can be its own target before the host inserts paragraphs.
+		// Stop linting that ancestor once all its leaves belong to closer blocks.
+		if (
+			!element.matches('textarea, input') &&
+			!seenBlockContainers.has(element) &&
+			fw.hasTarget(element)
+		) {
+			void fw.removeTarget(element as HTMLElement);
 		}
 	});
 }
