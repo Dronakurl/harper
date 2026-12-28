@@ -15,7 +15,12 @@
 //! 4. [`choose`] decides from their answers ([`Evidence`]).
 //! 5. [`runs`] joins neighbouring sentences of one language into the stretches a host lints.
 //!
-//! [`languages_of`] does all five for a host that can ask its plugins synchronously
+//! Between steps 3 and 4 a host checks whether the answers account for the text at all
+//! ([`explained`]). If they do not, it asks the remaining installed languages too and adds the
+//! first that knows every word ([`accounts_for`]): a short Slovak message where English is
+//! assumed is recognized by no plugin, so nothing else would point to Slovak.
+//!
+//! [`languages_of`] does all of this for a host that can ask its plugins synchronously
 //! (see [`Languages`]).
 
 use serde::{Deserialize, Serialize};
@@ -243,13 +248,22 @@ pub fn english_unknown_words(
     text: &str,
     dictionary: &impl Dictionary,
 ) -> (usize, Vec<(usize, usize)>) {
+    english_unknown_words_by(text, |word| dictionary.contains_word(word))
+}
+
+/// [`english_unknown_words`] for a host that has no English dictionary loaded, only a way to
+/// tell whether English `knows` a word (a word list, for example).
+pub fn english_unknown_words_by(
+    text: &str,
+    knows: impl Fn(&[char]) -> bool,
+) -> (usize, Vec<(usize, usize)>) {
     let chars: Vec<char> = text.chars().collect();
     let mut words = 0;
     let mut unknown = Vec::new();
     for token in PlainEnglish.parse(&chars) {
         if token.kind.is_word() {
             words += 1;
-            if !dictionary.contains_word(token.get_ch(&chars)) {
+            if !knows(token.get_ch(&chars)) {
                 unknown.push((token.span.start, token.span.end));
             }
         }
@@ -457,6 +471,33 @@ pub trait Languages {
     fn evidence(&mut self, language: &str, text: &str) -> Option<Evidence>;
     /// What English makes of `text`.
     fn english(&mut self, text: &str) -> Evidence;
+    /// Every installed plugin language. They are asked, one after the other, about a text that
+    /// neither English nor any of [`Hints::candidates`] explains (see [`explained`]), until one
+    /// knows every word of it ([`accounts_for`]). A host that must not load further plugins
+    /// leaves this empty.
+    fn installed(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// Whether a language that was asked accounts for the text: English or a candidate knows most
+/// of its words, or a candidate misses only diacritics. When none does, the text may be in a
+/// language nothing pointed to (a short text that no plugin recognized, where the language to
+/// assume is another one), and a host asks the remaining installed languages before [`choose`],
+/// passing on the first that [`accounts_for`] the text.
+pub fn explained(english: Evidence, evidence: &[(String, Evidence)]) -> bool {
+    english.words == 0
+        || english.unknown * 2 < english.words
+        || evidence
+            .iter()
+            .any(|(_, e)| !e.mostly_unknown() || e.only_diacritics_missing)
+}
+
+/// Whether a language nothing pointed to accounts for a text by its words alone: it knows every
+/// one of them. Anything less is not enough to take a text away from the language to assume
+/// (dictionaries know many words of other languages).
+pub fn accounts_for(evidence: Evidence) -> bool {
+    evidence.words > 0 && evidence.unknown == 0
 }
 
 /// The language of one piece of text. `surrounding` is the language of the text around it.
@@ -473,7 +514,7 @@ pub fn language_of(
         surrounding: surrounding.map(str::to_owned),
         detected: languages.detect(text),
     };
-    let evidence: Vec<(String, Evidence)> = hints
+    let mut evidence: Vec<(String, Evidence)> = hints
         .candidates()
         .into_iter()
         .filter_map(|id| {
@@ -481,7 +522,21 @@ pub fn language_of(
             Some((id, e))
         })
         .collect();
-    choose(&hints, word_count(text), languages.english(text), &evidence)
+    let english = languages.english(text);
+    if !explained(english, &evidence) {
+        for id in languages.installed() {
+            if id == ENGLISH || evidence.iter().any(|(asked, _)| *asked == id) {
+                continue;
+            }
+            if let Some(e) = languages.evidence(&id, text)
+                && accounts_for(e)
+            {
+                evidence.push((id, e));
+                break;
+            }
+        }
+    }
+    choose(&hints, word_count(text), english, &evidence)
 }
 
 /// The languages of a whole text, sentence by sentence.
@@ -780,10 +835,40 @@ mod tests {
         assert_eq!(OtherLanguageText::default(), OtherLanguageText::Check);
     }
 
+    #[test]
+    fn a_text_is_explained_when_a_language_that_was_asked_accounts_for_it() {
+        // English knows most of the words.
+        assert!(explained(e(4, 1), &[]));
+        // No words at all: nothing to ask about.
+        assert!(explained(e(0, 0), &[]));
+        // A candidate knows most of them, or misses only diacritics.
+        assert!(explained(e(4, 4), &ev(&[("sk", e(4, 1))])));
+        let no_diacritics = Evidence {
+            words: 4,
+            unknown: 3,
+            only_diacritics_missing: true,
+        };
+        assert!(explained(e(4, 4), &ev(&[("sk", no_diacritics)])));
+        // Nobody does.
+        assert!(!explained(e(4, 3), &ev(&[("de", e(4, 4))])));
+        assert!(!explained(e(4, 2), &[]));
+    }
+
+    #[test]
+    fn english_words_can_come_from_a_list() {
+        let (words, unknown) = english_unknown_words_by("The quick xyzq fox.", |word| {
+            ["the", "quick", "fox"]
+                .contains(&word.iter().collect::<String>().to_lowercase().as_str())
+        });
+        assert_eq!((words, unknown), (4, vec![(10, 14)]));
+    }
+
     /// Slovak knows words with Slovak letters and a few more, German words from a short list,
     /// English the rest.
     struct Fake {
         asked: Vec<(String, String)>,
+        /// Whether the host lets every installed language be asked.
+        all: bool,
     }
 
     const SLOVAK: &[&str] = &[
@@ -832,13 +917,49 @@ mod tests {
                 w.is_ascii() && !SLOVAK.contains(&w) && !GERMAN.contains(&w)
             })
         }
+        fn installed(&mut self) -> Vec<String> {
+            if self.all {
+                vec!["sk".to_owned(), "de".to_owned()]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    #[test]
+    fn the_other_installed_languages_are_asked_about_a_text_nothing_explains() {
+        // A short Slovak text where English is assumed: no plugin recognizes it, so Slovak is
+        // not a candidate.
+        let text = "Ahoj, ako sa máš?";
+        let mut fake = Fake {
+            asked: Vec::new(),
+            all: false,
+        };
+        assert_eq!(language_of(text, "en", None, None, &mut fake), "en");
+        assert!(fake.asked.is_empty());
+
+        fake.all = true;
+        assert_eq!(language_of(text, "en", None, None, &mut fake), "sk");
+        // A language that does not know every word is not enough.
+        assert_eq!(
+            language_of("Ahoj, ako xyzq?", "en", None, None, &mut fake),
+            "en"
+        );
+        // English text is explained by English: nobody else is asked.
+        fake.asked.clear();
+        let english = "This is fine.";
+        assert_eq!(language_of(english, "en", None, None, &mut fake), "en");
+        assert!(fake.asked.is_empty());
     }
 
     #[test]
     fn a_text_is_decided_sentence_by_sentence() {
         let text = "Ahoj, ako sa dnes máš? This is an English sentence here. Dobre som bol v \
                     meste.\n\nGuten Morgen, wie geht es dir heute?";
-        let mut fake = Fake { asked: Vec::new() };
+        let mut fake = Fake {
+            asked: Vec::new(),
+            all: false,
+        };
         let languages: Vec<(String, String)> = languages_of(text, "sk", None, &mut fake)
             .into_iter()
             .map(|r| {
