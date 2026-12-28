@@ -17,8 +17,9 @@
 //!
 //! Between steps 3 and 4 a host checks whether the answers account for the text at all
 //! ([`explained`]). If they do not, it asks the remaining installed languages too and adds the
-//! first that knows every word ([`accounts_for`]): a short Slovak message where English is
-//! assumed is recognized by no plugin, so nothing else would point to Slovak.
+//! one that knows the words best, if it knows nearly all of them ([`accounts_for`]): a short
+//! Slovak message where English is assumed is recognized by no plugin, so nothing else would
+//! point to Slovak.
 //!
 //! [`languages_of`] does all of this for a host that can ask its plugins synchronously
 //! (see [`Languages`]).
@@ -27,8 +28,8 @@
 //!
 //! A text in a plugin's language where English is the language to assume. Nothing points to the
 //! plugin's language, so a sentence is taken for English unless it is long enough for the plugin
-//! to recognize it or the plugin knows every word of it; a short sentence with a typo or a name
-//! in it is not. In our measurement 83 % of the Slovak sentences inside English paragraphs and
+//! to recognize it or the plugin knows all its words but one; a short sentence with two unknown
+//! words is not. In our measurement 83 % of the Slovak sentences inside English paragraphs and
 //! 88 % of those in Slovak paragraphs got the right language that way, against 92 % with Slovak
 //! as the language to assume.
 
@@ -482,8 +483,8 @@ pub trait Languages {
     fn english(&mut self, text: &str) -> Evidence;
     /// Every installed plugin language. They are asked, one after the other, about a text that
     /// neither English nor any of [`Hints::candidates`] explains (see [`explained`]), until one
-    /// knows every word of it ([`accounts_for`]). A host that must not load further plugins
-    /// leaves this empty.
+    /// knows every word of it; the one that [`accounts_for`] the text best is added to the
+    /// candidates. A host that must not load further plugins leaves this empty.
     fn installed(&mut self) -> Vec<String> {
         Vec::new()
     }
@@ -493,7 +494,7 @@ pub trait Languages {
 /// of its words, or a candidate misses only diacritics. When none does, the text may be in a
 /// language nothing pointed to (a short text that no plugin recognized, where the language to
 /// assume is another one), and a host asks the remaining installed languages before [`choose`],
-/// passing on the first that [`accounts_for`] the text.
+/// passing on the one that [`accounts_for`] the text best.
 pub fn explained(english: Evidence, evidence: &[(String, Evidence)]) -> bool {
     english.words == 0
         || english.unknown * 2 < english.words
@@ -503,10 +504,11 @@ pub fn explained(english: Evidence, evidence: &[(String, Evidence)]) -> bool {
 }
 
 /// Whether a language nothing pointed to accounts for a text by its words alone: it knows every
-/// one of them. Anything less is not enough to take a text away from the language to assume
-/// (dictionaries know many words of other languages).
+/// word, or all but one of at least three (a typo or a name). Anything less is not enough to
+/// take a text away from the language to assume (dictionaries know many words of other
+/// languages). Of several languages that do, the one with the fewest unknown words is taken.
 pub fn accounts_for(evidence: Evidence) -> bool {
-    evidence.words > 0 && evidence.unknown == 0
+    evidence.words > 0 && (evidence.unknown == 0 || (evidence.unknown == 1 && evidence.words >= 3))
 }
 
 /// The language of one piece of text. `surrounding` is the language of the text around it.
@@ -533,17 +535,23 @@ pub fn language_of(
         .collect();
     let english = languages.english(text);
     if !explained(english, &evidence) {
+        let mut best: Option<(String, Evidence)> = None;
         for id in languages.installed() {
             if id == ENGLISH || evidence.iter().any(|(asked, _)| *asked == id) {
                 continue;
             }
             if let Some(e) = languages.evidence(&id, text)
                 && accounts_for(e)
+                && best.as_ref().is_none_or(|(_, b)| e.unknown < b.unknown)
             {
-                evidence.push((id, e));
-                break;
+                best = Some((id, e));
+                // Nothing can account for the text better than a language that knows it all.
+                if e.unknown == 0 {
+                    break;
+                }
             }
         }
+        evidence.extend(best);
     }
     choose(&hints, word_count(text), english, &evidence)
 }
@@ -949,11 +957,18 @@ mod tests {
 
         fake.all = true;
         assert_eq!(language_of(text, "en", None, None, &mut fake), "sk");
-        // A language that does not know every word is not enough.
+        // One unknown word of three is a typo.
         assert_eq!(
             language_of("Ahoj, ako xyzq?", "en", None, None, &mut fake),
+            "sk"
+        );
+        // More than that is not enough, nor is one of two.
+        assert_eq!(
+            language_of("Ahoj, qwrt xyzq?", "en", None, None, &mut fake),
             "en"
         );
+        assert_eq!(language_of("Ahoj xyzq", "en", None, None, &mut fake), "en");
+        assert!(accounts_for(e(3, 1)) && !accounts_for(e(2, 1)) && !accounts_for(e(9, 2)));
         // English text is explained by English: nobody else is asked.
         fake.asked.clear();
         let english = "This is fine.";
