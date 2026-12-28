@@ -21,6 +21,10 @@
 //! Slovak message where English is assumed is recognized by no plugin, so nothing else would
 //! point to Slovak.
 //!
+//! A text may also be in a language nobody installed. [`unexplained`] tells from the same answers,
+//! and [`Decision`] and [`Run`] carry it, so that a host can say it once instead of reporting
+//! every word as misspelled.
+//!
 //! [`languages_of`] does all of this for a host that can ask its plugins synchronously
 //! (see [`Languages`]).
 //!
@@ -67,6 +71,9 @@ pub struct Evidence {
     /// diacritics ("Dam" for the Slovak "Dám").
     #[serde(default)]
     pub only_diacritics_missing: bool,
+    /// How many of the unknown words are its own, only written without their diacritics.
+    #[serde(default)]
+    pub diacritics_missing: usize,
 }
 
 impl Evidence {
@@ -75,7 +82,7 @@ impl Evidence {
         Self {
             words,
             unknown: 0,
-            only_diacritics_missing: false,
+            ..Self::default()
         }
     }
 
@@ -248,7 +255,7 @@ pub fn english_evidence(text: &str, dictionary: &impl Dictionary) -> Evidence {
     Evidence {
         words,
         unknown: unknown.len(),
-        only_diacritics_missing: false,
+        ..Evidence::default()
     }
 }
 
@@ -418,30 +425,49 @@ pub struct Run {
     pub start: usize,
     pub end: usize,
     pub language: String,
+    /// See [`Decision::unexplained`].
+    #[serde(default)]
+    pub unexplained: bool,
+}
+
+/// What the rules say about one piece of text.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Decision {
+    /// The language to check the text in.
+    pub language: String,
+    /// Whether the text is in a language that is not installed, as far as the words tell (see
+    /// [`unexplained`]). `language` is then only the best of the installed ones, and nearly
+    /// every word would be reported as misspelled; a host says once that it has no language for
+    /// the text instead.
+    #[serde(default)]
+    pub unexplained: bool,
 }
 
 /// Joins the sentences of a text of `length` characters into stretches of one language that
-/// cover the whole text. `languages` holds the language of each of `sentences`. What lies between
-/// two sentences goes to the one before; a text without sentences gets no run.
-pub fn runs(length: usize, sentences: &[Sentence], languages: &[String]) -> Vec<Run> {
+/// cover the whole text. `decisions` holds what was decided about each of `sentences`. What lies
+/// between two sentences goes to the one before; a text without sentences gets no run.
+pub fn runs(length: usize, sentences: &[Sentence], decisions: &[Decision]) -> Vec<Run> {
     let mut out: Vec<Run> = Vec::new();
-    for (sentence, language) in sentences.iter().zip(languages) {
-        match out.last_mut() {
-            Some(last) if last.language == *language => {}
+    for (sentence, decision) in sentences.iter().zip(decisions) {
+        let start = match out.last_mut() {
+            Some(last)
+                if last.language == decision.language
+                    && last.unexplained == decision.unexplained =>
+            {
+                continue;
+            }
             Some(last) => {
                 last.end = sentence.start;
-                out.push(Run {
-                    start: sentence.start,
-                    end: length,
-                    language: language.clone(),
-                });
+                sentence.start
             }
-            None => out.push(Run {
-                start: 0,
-                end: length,
-                language: language.clone(),
-            }),
-        }
+            None => 0,
+        };
+        out.push(Run {
+            start,
+            end: length,
+            language: decision.language.clone(),
+            unexplained: decision.unexplained,
+        });
     }
     out
 }
@@ -511,6 +537,79 @@ pub fn accounts_for(evidence: Evidence) -> bool {
     evidence.words > 0 && (evidence.unknown == 0 || (evidence.unknown == 1 && evidence.words >= 3))
 }
 
+/// Whether a text is in a language that is not installed: English does not know its words and
+/// no installed language explains it either.
+///
+/// - `english`: what English makes of the text [`without_code`], so that a line of options or
+///   identifiers does not pass for a foreign language.
+/// - `evidence`: what every other installed language makes of the text. One that was not asked
+///   is not known not to explain it.
+/// - `surroundings`: whether the text around it is unexplained. A short sentence says too little
+///   by itself, but in such a paragraph it is in the paragraph's language.
+///
+/// English has to miss at least three words and half of them all, which keeps English with a
+/// few typos or names out. In a longer text two fifths are enough: English knows many of the
+/// short words of French or Spanish.
+pub fn unexplained(english: Evidence, evidence: &[(String, Evidence)], surroundings: bool) -> bool {
+    let Evidence { words, unknown, .. } = english;
+    let half = unknown * 2 >= words;
+    let foreign_to_english = if surroundings {
+        unknown > 0 && half
+    } else {
+        unknown >= 3
+            && (half || (words >= MIN_WORDS_FOR_LANGUAGE_DETECTION && unknown * 5 >= words * 2))
+    };
+    foreign_to_english && none_explains(evidence)
+}
+
+/// Whether each of the languages misses most of the words. Words that only lack their diacritics
+/// are words of the language.
+fn none_explains(evidence: &[(String, Evidence)]) -> bool {
+    evidence.iter().all(|(_, e)| {
+        Evidence {
+            unknown: e.unknown.saturating_sub(e.diacritics_missing),
+            ..*e
+        }
+        .mostly_unknown()
+    })
+}
+
+/// `text` with the pieces that are not words of any language replaced by spaces: options, paths,
+/// variables, function calls, names with a digit, an underscore or a capital inside. Offsets stay
+/// as they were.
+pub fn without_code(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for piece in text.split_inclusive(char::is_whitespace) {
+        let word = piece.trim_end();
+        if is_code(word) {
+            out.extend(word.chars().map(|_| ' '));
+            out.push_str(&piece[word.len()..]);
+        } else {
+            out.push_str(piece);
+        }
+    }
+    out
+}
+
+fn is_code(piece: &str) -> bool {
+    let core = piece.trim_matches(|c: char| !c.is_alphanumeric());
+    if core.is_empty() {
+        return false;
+    }
+    let start = piece.find(core).unwrap_or(0);
+    let (before, after) = (&piece[..start], &piece[start + core.len()..]);
+    let chars: Vec<char> = core.chars().collect();
+    before.contains([
+        '-', '/', '\\', '$', '@', '#', '<', '`', '_', '=', '~', '+', '*', '%', '&', '|',
+    ]) || after.contains(['=', '/', '\\', '_', '`', '>', '*', '$', '('])
+        || chars
+            .iter()
+            .any(|c| !c.is_alphabetic() && !matches!(c, '\'' | '’' | '-'))
+        || chars
+            .windows(2)
+            .any(|c| c[0].is_lowercase() && c[1].is_uppercase())
+}
+
 /// The language of one piece of text. `surrounding` is the language of the text around it.
 pub fn language_of(
     text: &str,
@@ -519,10 +618,26 @@ pub fn language_of(
     surrounding: Option<&str>,
     languages: &mut impl Languages,
 ) -> String {
+    let surrounding = surrounding.map(|language| Decision {
+        language: language.to_owned(),
+        unexplained: false,
+    });
+    decide(text, fallback, previous, surrounding.as_ref(), languages).language
+}
+
+/// The language of one piece of text, and whether an installed language explains it at all.
+/// `surrounding` is what was decided about the text around it.
+pub fn decide(
+    text: &str,
+    fallback: &str,
+    previous: Option<&str>,
+    surrounding: Option<&Decision>,
+    languages: &mut impl Languages,
+) -> Decision {
     let hints = Hints {
         fallback: fallback.to_owned(),
         previous: previous.map(str::to_owned),
-        surrounding: surrounding.map(str::to_owned),
+        surrounding: surrounding.map(|s| s.language.clone()),
         detected: languages.detect(text),
     };
     let mut evidence: Vec<(String, Evidence)> = hints
@@ -534,26 +649,43 @@ pub fn language_of(
         })
         .collect();
     let english = languages.english(text);
-    if !explained(english, &evidence) {
-        let mut best: Option<(String, Evidence)> = None;
+    let in_unexplained_text = surrounding.is_some_and(|s| s.unexplained);
+    let explained = explained(english, &evidence);
+    // Worked out before the other languages are asked: when English or a candidate accounts for
+    // the text, there is no reason to load them.
+    let may_be_unexplained = unexplained(english, &evidence, in_unexplained_text)
+        && unexplained(
+            languages.english(&without_code(text)),
+            &evidence,
+            in_unexplained_text,
+        );
+    let mut others: Vec<(String, Evidence)> = Vec::new();
+    if !explained || may_be_unexplained {
         for id in languages.installed() {
             if id == ENGLISH || evidence.iter().any(|(asked, _)| *asked == id) {
                 continue;
             }
-            if let Some(e) = languages.evidence(&id, text)
-                && accounts_for(e)
-                && best.as_ref().is_none_or(|(_, b)| e.unknown < b.unknown)
-            {
-                best = Some((id, e));
+            if let Some(e) = languages.evidence(&id, text) {
+                others.push((id, e));
                 // Nothing can account for the text better than a language that knows it all.
-                if e.unknown == 0 {
+                if e.unknown == 0 && accounts_for(e) {
                     break;
                 }
             }
         }
+    }
+    let unexplained = may_be_unexplained && none_explains(&others);
+    if !explained {
+        let best = others
+            .into_iter()
+            .filter(|(_, e)| accounts_for(*e))
+            .min_by_key(|(_, e)| e.unknown);
         evidence.extend(best);
     }
-    choose(&hints, word_count(text), english, &evidence)
+    Decision {
+        language: choose(&hints, word_count(text), english, &evidence),
+        unexplained,
+    }
 }
 
 /// The languages of a whole text, sentence by sentence.
@@ -568,7 +700,7 @@ pub fn languages_of(
     languages: &mut impl Languages,
 ) -> Vec<Run> {
     let all = sentences(text);
-    let mut chosen: Vec<String> = Vec::with_capacity(all.len());
+    let mut chosen: Vec<Decision> = Vec::with_capacity(all.len());
     let mut i = 0;
     while i < all.len() {
         let paragraph = all[i].paragraph;
@@ -581,12 +713,12 @@ pub fn languages_of(
             end: all[i + count - 1].end,
             paragraph,
         };
-        let of_paragraph = language_of(&whole.of(text), fallback, previous, None, languages);
+        let of_paragraph = decide(&whole.of(text), fallback, previous, None, languages);
         if count == 1 {
             chosen.push(of_paragraph);
         } else {
             for sentence in &all[i..i + count] {
-                chosen.push(language_of(
+                chosen.push(decide(
                     &sentence.of(text),
                     fallback,
                     None,
@@ -623,6 +755,7 @@ mod tests {
             words,
             unknown,
             only_diacritics_missing: false,
+            ..Evidence::default()
         }
     }
 
@@ -697,6 +830,7 @@ mod tests {
             words: 2,
             unknown: 1,
             only_diacritics_missing: true,
+            ..Evidence::default()
         };
         assert_eq!(choose(&h, 2, e(2, 0), &ev(&[("sk", sk)])), "sk");
     }
@@ -807,7 +941,10 @@ mod tests {
     fn runs_cover_the_text_and_join_neighbours() {
         let text = "Ahoj Peter. Hello John. How are you?\n\nDobre.";
         let all = sentences(text);
-        let languages = ["sk", "en", "en", "sk"].map(String::from);
+        let languages = ["sk", "en", "en", "sk"].map(|language| Decision {
+            language: language.into(),
+            unexplained: false,
+        });
         let r = runs(text.chars().count(), &all, &languages);
         assert_eq!(
             r,
@@ -815,17 +952,20 @@ mod tests {
                 Run {
                     start: 0,
                     end: 12,
-                    language: "sk".into()
+                    language: "sk".into(),
+                    unexplained: false
                 },
                 Run {
                     start: 12,
                     end: 38,
-                    language: "en".into()
+                    language: "en".into(),
+                    unexplained: false
                 },
                 Run {
                     start: 38,
                     end: 44,
-                    language: "sk".into()
+                    language: "sk".into(),
+                    unexplained: false
                 },
             ]
         );
@@ -864,6 +1004,7 @@ mod tests {
             words: 4,
             unknown: 3,
             only_diacritics_missing: true,
+            ..Evidence::default()
         };
         assert!(explained(e(4, 4), &ev(&[("sk", no_diacritics)])));
         // Nobody does.
@@ -906,6 +1047,7 @@ mod tests {
             words: w.len(),
             unknown: w.iter().filter(|w| !knows(w)).count(),
             only_diacritics_missing: false,
+            ..Evidence::default()
         }
     }
 
@@ -1012,6 +1154,97 @@ mod tests {
                 .iter()
                 .filter(|(language, _)| language == "de")
                 .all(|(_, text)| text.starts_with("Guten"))
+        );
+    }
+
+    /// A text in a language nobody has, one word per number of `xq`, among `known` English words.
+    fn foreign(unknown: usize, known: usize) -> Evidence {
+        e(unknown + known, unknown)
+    }
+
+    #[test]
+    fn a_text_is_unexplained_when_english_misses_half_of_it_and_three_words() {
+        assert!(unexplained(foreign(3, 0), &[], false));
+        assert!(unexplained(foreign(3, 3), &[], false));
+        // Two words, or three of seven: a name, typos.
+        assert!(!unexplained(foreign(2, 0), &[], false));
+        assert!(!unexplained(foreign(3, 4), &[], false));
+        // From ten words on two fifths are enough.
+        assert!(unexplained(foreign(4, 6), &[], false));
+        assert!(!unexplained(foreign(4, 7), &[], false));
+        // A short sentence follows the paragraph, unless English knows most of it.
+        assert!(unexplained(foreign(1, 1), &[], true));
+        assert!(!unexplained(foreign(1, 2), &[], true));
+        assert!(!unexplained(foreign(0, 0), &[], true));
+    }
+
+    #[test]
+    fn an_installed_language_explains_a_text_also_without_diacritics() {
+        assert!(unexplained(foreign(6, 0), &ev(&[("sk", e(6, 5))]), false));
+        assert!(!unexplained(foreign(6, 0), &ev(&[("sk", e(6, 2))]), false));
+        let without = Evidence {
+            diacritics_missing: 4,
+            ..e(6, 5)
+        };
+        assert!(!unexplained(foreign(6, 0), &ev(&[("sk", without)]), false));
+        // One of several is enough.
+        let both = ev(&[("de", e(6, 6)), ("sk", without)]);
+        assert!(!unexplained(foreign(6, 0), &both, false));
+    }
+
+    #[test]
+    fn code_is_left_out_and_offsets_stay() {
+        let text = "Run `cargo_x` with --no-dflt, see src/lib.rs or fooBar(x); it's a well-known (old) trick.";
+        let left = without_code(text);
+        assert_eq!(left.chars().count(), text.chars().count());
+        assert_eq!(
+            left.split_whitespace().collect::<Vec<_>>().join(" "),
+            "Run with see or it's a well-known (old) trick."
+        );
+        assert_eq!(without_code("Čau,\n  svet  "), "Čau,\n  svet  ");
+    }
+
+    #[test]
+    fn a_text_in_a_language_nobody_has_is_one_unexplained_run() {
+        // Fake English knows every ASCII word, so the text has letters of its own.
+        let text = "Това е първото изречение тук. Да, добре. This is English.";
+        let mut fake = Fake {
+            asked: Vec::new(),
+            all: true,
+        };
+        // Fake Slovak claims every word that is not ASCII; leave it out here.
+        struct NoSlovak<'a>(&'a mut Fake);
+        impl Languages for NoSlovak<'_> {
+            fn detect(&mut self, text: &str) -> Vec<Detected> {
+                self.0.detect(text)
+            }
+            fn evidence(&mut self, language: &str, text: &str) -> Option<Evidence> {
+                (language == "de").then(|| self.0.evidence("de", text))?
+            }
+            fn english(&mut self, text: &str) -> Evidence {
+                self.0.english(text)
+            }
+            fn installed(&mut self) -> Vec<String> {
+                vec!["de".to_owned()]
+            }
+        }
+        let found = languages_of(text, ENGLISH, None, &mut NoSlovak(&mut fake));
+        let split = text.chars().take_while(|c| *c != 'T').count();
+        assert_eq!(
+            found
+                .iter()
+                .map(|r| (r.start, r.end, r.language.as_str(), r.unexplained))
+                .collect::<Vec<_>>(),
+            [
+                (0, split, "en", true),
+                (split, text.chars().count(), "en", false)
+            ]
+        );
+        // With Slovak installed (which claims these words) the text is explained.
+        assert!(
+            languages_of(text, ENGLISH, None, &mut fake)
+                .iter()
+                .all(|r| !r.unexplained)
         );
     }
 }
