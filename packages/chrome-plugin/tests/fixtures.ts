@@ -3,7 +3,10 @@ import path from 'node:path';
 import { test as base, expect } from '@playwright/test';
 import { withExtension } from 'playwright-webextext';
 
-const pathToExtension = path.join(import.meta.dirname, '../build');
+/** The unpacked extension under test: `../build`, or an unpacked package (`HARPER_TEST_EXTENSION_DIR`). */
+const pathToExtension = path.resolve(
+	process.env.HARPER_TEST_EXTENSION_DIR ?? path.join(import.meta.dirname, '../build'),
+);
 const welcomeUrl = 'https://writewithharper.com/install-browser-extension';
 
 const test = base.extend({
@@ -64,4 +67,4 @@ const test = base.extend({
 	],
 });
 
-export { test, expect };
+export { pathToExtension, test, expect };

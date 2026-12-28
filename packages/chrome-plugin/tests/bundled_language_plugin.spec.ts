@@ -1,6 +1,6 @@
 import path from 'node:path';
 import type { BrowserContext, Page } from '@playwright/test';
-import { expect, test } from './fixtures';
+import { expect, pathToExtension, test } from './fixtures';
 import {
 	assertPageHasNHighlights,
 	getBackground,
@@ -85,7 +85,7 @@ test.describe('bundled language plugin', () => {
 		await openOptions(context, page);
 		await page.setInputFiles(
 			'#language-plugin-file',
-			path.join(import.meta.dirname, `../build/plugins/harper-${LANGUAGE}.wasm`),
+			path.join(pathToExtension, `plugins/harper-${LANGUAGE}.wasm`),
 		);
 		const row = languageRow(page, `(${LANGUAGE},`);
 		await expect(row).toContainText('replaces the one included in the extension', {
@@ -98,6 +98,31 @@ test.describe('bundled language plugin', () => {
 		await expect(row).not.toContainText('replaces');
 		expect(await stored(context, 'language')).toBe(LANGUAGE);
 		await expectOneSlovakTypo(page);
+	});
+
+	test('the new profile keeps the bundled language after the background restarts', async ({
+		context,
+		page,
+	}) => {
+		await expect.poll(() => stored(context, 'language'), { timeout: 60_000 }).toBe(LANGUAGE);
+		await restartBackground(context, page);
+		expect(await storedLanguageFromPage(page)).toBe(LANGUAGE);
+		await expectOneSlovakTypo(page);
+	});
+
+	test('a stored language without its plugin is reported', async ({ context, page }) => {
+		const background = await getBackground(context);
+		await background.evaluate(() => chrome.storage.local.set({ language: 'xx' }));
+		await restartBackground(context, page);
+		await expect(page.locator('#language-missing')).toContainText('“xx” is not installed', {
+			timeout: 60_000,
+		});
+		expect(await storedLanguageFromPage(page)).toBe('xx');
+		expect(await page.evaluate(() => chrome.action.getBadgeText({}))).toBe('!');
+
+		await page.evaluate(() => chrome.storage.local.set({ popupState: { page: 'main' } }));
+		await page.goto(`chrome-extension://${await getExtensionId(context)}/popup.html`);
+		await expect(page.getByRole('alert')).toContainText('“xx” is not installed');
 	});
 
 	test('a stored language wins over the default', async ({ context, page }) => {

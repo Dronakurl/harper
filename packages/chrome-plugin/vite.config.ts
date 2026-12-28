@@ -6,7 +6,7 @@ import path from 'path';
 import copy from 'rollup-plugin-copy';
 import sveltePreprocess from 'svelte-preprocess';
 import { defineConfig, loadEnv, type Plugin, type PluginOption } from 'vite';
-import type { BundledPlugin } from './src/bundledPlugins';
+import type { BundledPlugin, BundleIndex } from './src/bundledPlugins';
 import manifest from './src/manifest';
 
 type PluginFile = { plugin: BundledPlugin; bytes: Buffer };
@@ -44,8 +44,8 @@ async function readBundledPlugins(list: string | undefined): Promise<PluginFile[
 	return plugins;
 }
 
-/** Writes the bundled plugins into the package. */
-function bundlePlugins(plugins: PluginFile[]): Plugin {
+/** Writes the bundled plugins and `plugins/index.json`, which lists them, into the package. */
+function bundlePlugins(plugins: PluginFile[], defaultLanguage: string): Plugin {
 	return {
 		name: 'harper-bundle-plugins',
 		apply: 'build',
@@ -53,6 +53,12 @@ function bundlePlugins(plugins: PluginFile[]): Plugin {
 			for (const { plugin, bytes } of plugins) {
 				this.emitFile({ type: 'asset', fileName: plugin.file, source: bytes });
 			}
+			const index: BundleIndex = { defaultLanguage, plugins: plugins.map((p) => p.plugin) };
+			this.emitFile({
+				type: 'asset',
+				fileName: 'plugins/index.json',
+				source: `${JSON.stringify(index, null, '\t')}\n`,
+			});
 		},
 	};
 }
@@ -83,10 +89,6 @@ export default defineConfig(async ({ mode }) => {
 	}
 
 	return {
-		define: {
-			__HARPER_BUNDLED_PLUGINS__: JSON.stringify(bundled.map(({ plugin }) => plugin)),
-			__HARPER_DEFAULT_LANGUAGE__: JSON.stringify(defaultLanguage),
-		},
 		build: {
 			minify: false,
 			outDir: 'build',
@@ -106,7 +108,7 @@ export default defineConfig(async ({ mode }) => {
 					},
 				],
 			}) as unknown as PluginOption,
-			bundlePlugins(bundled),
+			bundlePlugins(bundled, defaultLanguage),
 			tailwindcss(),
 			crx({ manifest, browser }) as unknown as PluginOption,
 			svelte({
