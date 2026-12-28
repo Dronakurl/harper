@@ -32,6 +32,10 @@ fn handle<P: LanguagePlugin>(slot: &mut Option<P>, req: Request) -> Value {
         Request::Words { offset, limit } => {
             json!({ "ok": slot.get_or_insert_with(P::new).words(offset, limit) })
         }
+        Request::UnknownWords { text, user_words } => {
+            let plugin = slot.get_or_insert_with(P::new);
+            json!({ "ok": plugin.unknown_words(&text, user_words.as_deref()) })
+        }
     }
 }
 
@@ -145,6 +149,79 @@ mod tests {
         let out = dispatch(&mut slot, br#"{"method":"no_such_method"}"#);
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert!(v["err"].as_str().unwrap().starts_with("invalid request"));
+    }
+
+    /// As with `words`: `null` from a plugin that cannot tell, an error from an older one.
+    #[test]
+    fn unknown_words_are_null_by_default_and_returned_when_a_plugin_has_them() {
+        let request = br#"{"method":"unknown_words","params":{"text":"Dam to xyz"}}"#;
+        let mut slot: Option<Counting> = None;
+        let v: serde_json::Value = serde_json::from_slice(&dispatch(&mut slot, request)).unwrap();
+        assert_eq!(v["ok"], serde_json::Value::Null);
+
+        struct Knowing;
+        impl LanguagePlugin for Knowing {
+            fn info() -> PluginInfo {
+                Counting::info()
+            }
+            fn new() -> Self {
+                Knowing
+            }
+            fn lint(&mut self, _: LintRequest) -> Vec<PluginLint> {
+                Vec::new()
+            }
+            fn lint_descriptions(&self) -> BTreeMap<String, String> {
+                BTreeMap::new()
+            }
+            fn default_config(&self) -> PluginConfig {
+                PluginConfig::new()
+            }
+            fn unknown_words(
+                &mut self,
+                text: &str,
+                _: Option<&[String]>,
+            ) -> Option<crate::UnknownWords> {
+                Some(crate::UnknownWords {
+                    words: text.split_whitespace().count(),
+                    unknown: vec![crate::UnknownWord {
+                        start: 0,
+                        end: 3,
+                        only_diacritics_missing: true,
+                    }],
+                })
+            }
+        }
+        let mut slot: Option<Knowing> = None;
+        let v: serde_json::Value = serde_json::from_slice(&dispatch(&mut slot, request)).unwrap();
+        assert_eq!(
+            v["ok"],
+            serde_json::json!({
+                "words": 3,
+                "unknown": [{ "start": 0, "end": 3, "only_diacritics_missing": true }]
+            })
+        );
+    }
+
+    #[test]
+    fn unknown_words_are_worked_out_from_lints_for_a_plugin_without_the_method() {
+        let lint = |span, kind: &str, with: &str| PluginLint {
+            span,
+            rule: String::new(),
+            kind: kind.to_owned(),
+            message: String::new(),
+            suggestions: vec![crate::PluginSuggestion::ReplaceWith(with.to_owned())],
+            priority: 0,
+        };
+        let lints = [
+            lint((0, 3), "Spelling", "Dám"),
+            lint((7, 10), "Spelling", "xyl"),
+            lint((4, 6), "Style", "ten"),
+        ];
+        let u = crate::UnknownWords::from_lints("Dam to xyz 12 –", &lints);
+        assert_eq!(u.words, 3);
+        assert_eq!(u.unknown.len(), 2);
+        assert!(u.unknown[0].only_diacritics_missing && !u.unknown[1].only_diacritics_missing);
+        assert!(!u.only_diacritics_missing());
     }
 
     #[test]

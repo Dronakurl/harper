@@ -1,0 +1,872 @@
+//! Which language a text is in, when that is left to Harper (the `auto` language setting), and
+//! what to do with text in another language when it is not.
+//!
+//! Only the rules live here, so that every host decides the same way: nothing in this module
+//! loads a language plugin or keeps state. A host says what it knows (the language to assume,
+//! which plugins recognize the text, how many words each language does not know) and gets the
+//! language back.
+//!
+//! The work is split so that a host loads as few plugins as it can:
+//!
+//! 1. [`sentences`] splits a text into the pieces whose language is decided, sentence by sentence.
+//! 2. The host asks every installed plugin whether the text is in its language (`detect`, which
+//!    is cheap and loads no dictionary) and puts the answers into [`Hints`].
+//! 3. [`Hints::candidates`] names the few languages worth asking which words they do not know.
+//! 4. [`choose`] decides from their answers ([`Evidence`]).
+//! 5. [`runs`] joins neighbouring sentences of one language into the stretches a host lints.
+//!
+//! [`languages_of`] does all five for a host that can ask its plugins synchronously
+//! (see [`Languages`]).
+
+use serde::{Deserialize, Serialize};
+
+use crate::parsers::{Parser, PlainEnglish};
+use crate::spell::Dictionary;
+
+/// The language Harper itself checks. It is always available and never a plugin.
+pub const ENGLISH: &str = "en";
+
+/// From this many words on, a text says enough about its language by itself. A shorter text
+/// leans on the language to assume.
+pub const MIN_WORDS_FOR_LANGUAGE_DETECTION: usize = 10;
+
+/// How sure a plugin must be that a text is in its language (its answer to `detect`) for the
+/// language to be considered.
+pub const MIN_CONFIDENCE: f32 = 0.5;
+
+/// The number of words in `text`, not counting numbers and lone punctuation.
+pub fn word_count(text: &str) -> usize {
+    text.split_whitespace()
+        .filter(|w| w.chars().any(char::is_alphabetic))
+        .count()
+}
+
+/// What one language makes of a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Evidence {
+    /// How many words the language counts in the text.
+    pub words: usize,
+    /// How many of them it does not know.
+    pub unknown: usize,
+    /// Whether every word it does not know is one of its own, only written without its
+    /// diacritics ("Dam" for the Slovak "Dám").
+    #[serde(default)]
+    pub only_diacritics_missing: bool,
+}
+
+impl Evidence {
+    /// A language that knows every one of `words` words.
+    pub fn knows_all(words: usize) -> Self {
+        Self {
+            words,
+            unknown: 0,
+            only_diacritics_missing: false,
+        }
+    }
+
+    /// One unknown word is a typo or a name, not another language.
+    fn mostly_unknown(self) -> bool {
+        self.unknown >= 2 && self.unknown * 2 >= self.words
+    }
+}
+
+/// How sure a plugin is that a text is in its language.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Detected {
+    pub language: String,
+    /// The plugin's answer to `detect`, 0 to 1.
+    pub confidence: f32,
+}
+
+/// What a host knows about a text before any language is asked about its words.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Hints {
+    /// The language to assume for a text too short to tell: the configured fallback language,
+    /// or the fixed language when one is set and only text in another language is looked for.
+    pub fallback: String,
+    /// The language the same field or document had before, if any.
+    #[serde(default)]
+    pub previous: Option<String>,
+    /// The language of the text around this one (of the paragraph a sentence is in), if known.
+    #[serde(default)]
+    pub surrounding: Option<String>,
+    /// The answers of the installed plugins to `detect`. A plugin that cannot tell is left out.
+    #[serde(default)]
+    pub detected: Vec<Detected>,
+}
+
+impl Hints {
+    /// The plugin that is surest the text is in its language, if any is sure enough.
+    pub fn recognized(&self) -> Option<&str> {
+        let mut best: Option<&Detected> = None;
+        for d in &self.detected {
+            if d.language != ENGLISH
+                && d.confidence >= MIN_CONFIDENCE
+                && best.is_none_or(|b| d.confidence > b.confidence)
+            {
+                best = Some(d);
+            }
+        }
+        best.map(|d| d.language.as_str())
+    }
+
+    /// The languages, other than English, to ask which words of the text they do not know: the
+    /// language to assume, the languages around the text, and those whose plugin recognizes it.
+    /// Languages left out are not loaded for this text at all.
+    pub fn candidates(&self) -> Vec<String> {
+        let sure = self
+            .detected
+            .iter()
+            .filter(|d| d.confidence >= MIN_CONFIDENCE)
+            .map(|d| d.language.as_str());
+        let mut out: Vec<String> = Vec::new();
+        for id in std::iter::once(self.fallback.as_str())
+            .chain(self.surrounding.as_deref())
+            .chain(self.previous.as_deref())
+            .chain(sure)
+        {
+            if id != ENGLISH && !id.is_empty() && !out.iter().any(|o| o == id) {
+                out.push(id.to_owned());
+            }
+        }
+        out
+    }
+}
+
+/// The language of a text.
+///
+/// - `words`: [`word_count`] of the text.
+/// - `english`: what English makes of it (see [`english_evidence`]).
+/// - `evidence`: what each of [`Hints::candidates`] makes of it. A language that could not be
+///   asked is left out.
+pub fn choose(
+    hints: &Hints,
+    words: usize,
+    english: Evidence,
+    evidence: &[(String, Evidence)],
+) -> String {
+    let fallback = hints.fallback.as_str();
+    let known = |id: &str| {
+        evidence
+            .iter()
+            .find(|(language, _)| language == id)
+            .map(|(_, e)| *e)
+    };
+    let knows_most = |except: Option<&str>| {
+        evidence
+            .iter()
+            .filter(|(id, _)| id != ENGLISH && Some(id.as_str()) != except)
+            .min_by_key(|(_, e)| e.unknown)
+            .map(|(id, e)| (id.as_str(), *e))
+    };
+    // The language knows most of the words, so it is this one; but not when English knows even
+    // those it does not: "Nice!", "I agree". Unless only diacritics are missing: "Dam to" is
+    // Slovak.
+    let unless_english = |language: &str, k: Evidence| {
+        let is_english = k.unknown > 0 && english.unknown == 0 && !k.only_diacritics_missing;
+        if is_english { ENGLISH } else { language }.to_owned()
+    };
+    // The language knows few of the words. Another candidate may know more of them, unless
+    // English knows more still.
+    let best = |first: &str, k: Evidence| {
+        let (language, unknown) = knows_most(Some(first))
+            .filter(|(_, e)| e.unknown < k.unknown)
+            .map(|(id, e)| (id, e.unknown))
+            .unwrap_or((first, k.unknown));
+        if english.unknown < unknown {
+            ENGLISH
+        } else {
+            language
+        }
+        .to_owned()
+    };
+
+    // A plugin can be wrong about a text, so its words have to agree.
+    if let Some(id) = hints.recognized() {
+        let k = known(id).unwrap_or(Evidence::knows_all(words));
+        return if k.mostly_unknown() {
+            best(id, k)
+        } else {
+            unless_english(id, k)
+        };
+    }
+
+    // English comes first where it is the language to assume, and for a text that is long enough
+    // for its own plugin to have recognized it. Another language then needs English not to know
+    // the words. (Dictionaries of other languages know many English words: the German one nearly
+    // every word of a simple sentence.)
+    if fallback == ENGLISH || words >= MIN_WORDS_FOR_LANGUAGE_DETECTION {
+        let english_knows_most = english.words == 0 || english.unknown * 2 < english.words;
+        return match knows_most(None) {
+            Some((id, e))
+                if !english_knows_most
+                    && e.unknown * 2 < e.words
+                    && e.unknown < english.unknown =>
+            {
+                id
+            }
+            _ => ENGLISH,
+        }
+        .to_owned();
+    }
+
+    // English is not kept: a short Slovak text after an English one would be all underlined.
+    if let Some(previous) = hints
+        .previous
+        .as_deref()
+        .filter(|p| *p != ENGLISH && *p != fallback)
+        && let Some(k) = known(previous).filter(|k| !k.mostly_unknown())
+    {
+        return unless_english(previous, k);
+    }
+    let k = known(fallback).unwrap_or(Evidence::knows_all(words));
+    if k.mostly_unknown() {
+        best(fallback, k)
+    } else {
+        unless_english(fallback, k)
+    }
+}
+
+/// What English makes of `text`, with words as English prose is split into them.
+pub fn english_evidence(text: &str, dictionary: &impl Dictionary) -> Evidence {
+    let (words, unknown) = english_unknown_words(text, dictionary);
+    Evidence {
+        words,
+        unknown: unknown.len(),
+        only_diacritics_missing: false,
+    }
+}
+
+/// The number of words English counts in `text` and the ones it does not know, as character
+/// offsets `[start, end)`.
+pub fn english_unknown_words(
+    text: &str,
+    dictionary: &impl Dictionary,
+) -> (usize, Vec<(usize, usize)>) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut words = 0;
+    let mut unknown = Vec::new();
+    for token in PlainEnglish.parse(&chars) {
+        if token.kind.is_word() {
+            words += 1;
+            if !dictionary.contains_word(token.get_ch(&chars)) {
+                unknown.push((token.span.start, token.span.end));
+            }
+        }
+    }
+    (words, unknown)
+}
+
+/// A piece of a text whose language is decided on its own: a sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sentence {
+    /// Character offsets (not bytes, not UTF-16) into the text: `[start, end)`.
+    pub start: usize,
+    pub end: usize,
+    /// Which paragraph of the text the sentence is in, counted from 0.
+    pub paragraph: usize,
+}
+
+impl Sentence {
+    /// The sentence itself.
+    pub fn of(&self, text: &str) -> String {
+        text.chars()
+            .skip(self.start)
+            .take(self.end - self.start)
+            .collect()
+    }
+}
+
+/// The sentences of `text`, in order. Pieces without a word (a line of dashes, a lone number)
+/// are left out; [`runs`] gives them to the sentence before.
+///
+/// The split does not depend on the language. A sentence ends at `.`, `!`, `?` or `…` followed by
+/// a capital letter or an opening quote or bracket (but not after a number: "on 5. January" in
+/// many languages), and at the end of a line that ends a sentence or is followed by a list item.
+/// A blank line ends the paragraph. A line break inside a sentence is a space.
+pub fn sentences(text: &str) -> Vec<Sentence> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut paragraph = 0;
+    let mut paragraph_has_sentence = false;
+    let mut start = 0;
+
+    let mut push = |start: usize, end: usize, paragraph: usize| -> bool {
+        let piece = &chars[start..end];
+        let Some(first) = piece.iter().position(|c| !c.is_whitespace()) else {
+            return false;
+        };
+        let last = piece.iter().rposition(|c| !c.is_whitespace()).unwrap();
+        if !piece.iter().any(|c| c.is_alphabetic()) {
+            return false;
+        }
+        out.push(Sentence {
+            start: start + first,
+            end: start + last + 1,
+            paragraph,
+        });
+        true
+    };
+
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\n' {
+            let next_line = next_non_blank(&chars, i + 1);
+            let blank_line = chars[i + 1..next_line].contains(&'\n');
+            let before = chars[start..i]
+                .iter()
+                .rev()
+                .find(|c| !c.is_whitespace() && !is_closer(**c));
+            let ends_here = before.is_some_and(|c| is_terminator(*c) || *c == ':');
+            let list_item = chars
+                .get(next_line)
+                .is_some_and(|c| matches!(c, '-' | '*' | '•' | '–' | '—' | '+') || c.is_numeric());
+            if blank_line || ends_here || list_item {
+                paragraph_has_sentence |= push(start, i, paragraph);
+                start = i + 1;
+                if blank_line && paragraph_has_sentence {
+                    paragraph += 1;
+                    paragraph_has_sentence = false;
+                }
+            }
+        } else if is_terminator(c) {
+            // Closing quotes and brackets belong to the sentence they end.
+            let mut end = i + 1;
+            while chars
+                .get(end)
+                .is_some_and(|c| is_terminator(*c) || is_closer(*c))
+            {
+                end += 1;
+            }
+            let next = next_non_space(&chars, end);
+            let after_number = c == '.' && i > 0 && chars[i - 1].is_numeric();
+            let new_sentence = next > end
+                && chars
+                    .get(next)
+                    .is_some_and(|c| c.is_uppercase() || is_opener(*c));
+            if new_sentence && !after_number && !chars[end..next].contains(&'\n') {
+                paragraph_has_sentence |= push(start, end, paragraph);
+                start = end;
+            }
+            i = end.max(i + 1);
+            continue;
+        }
+        i += 1;
+    }
+    push(start, chars.len(), paragraph);
+    out
+}
+
+fn is_terminator(c: char) -> bool {
+    matches!(c, '.' | '!' | '?' | '…')
+}
+
+fn is_closer(c: char) -> bool {
+    matches!(c, '"' | '\'' | '”' | '“' | '’' | '»' | '«' | ')' | ']')
+}
+
+fn is_opener(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '\'' | '„' | '“' | '‚' | '‘' | '«' | '»' | '(' | '['
+    )
+}
+
+/// The first character at or after `from` that is not a space or a tab.
+fn next_non_space(chars: &[char], from: usize) -> usize {
+    (from..chars.len())
+        .find(|i| !matches!(chars[*i], ' ' | '\t' | '\u{a0}'))
+        .unwrap_or(chars.len())
+}
+
+/// The first character at or after `from` that is not whitespace.
+fn next_non_blank(chars: &[char], from: usize) -> usize {
+    (from..chars.len())
+        .find(|i| !chars[*i].is_whitespace())
+        .unwrap_or(chars.len())
+}
+
+/// A stretch of a text in one language.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Run {
+    /// Character offsets into the text: `[start, end)`.
+    pub start: usize,
+    pub end: usize,
+    pub language: String,
+}
+
+/// Joins the sentences of a text of `length` characters into stretches of one language that
+/// cover the whole text. `languages` holds the language of each of `sentences`. What lies between
+/// two sentences goes to the one before; a text without sentences gets no run.
+pub fn runs(length: usize, sentences: &[Sentence], languages: &[String]) -> Vec<Run> {
+    let mut out: Vec<Run> = Vec::new();
+    for (sentence, language) in sentences.iter().zip(languages) {
+        match out.last_mut() {
+            Some(last) if last.language == *language => {}
+            Some(last) => {
+                last.end = sentence.start;
+                out.push(Run {
+                    start: sentence.start,
+                    end: length,
+                    language: language.clone(),
+                });
+            }
+            None => out.push(Run {
+                start: 0,
+                end: length,
+                language: language.clone(),
+            }),
+        }
+    }
+    out
+}
+
+/// What a host does with text in another language than the one the user set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OtherLanguageText {
+    /// Check everything in the set language.
+    #[default]
+    Check,
+    /// Leave sentences in another language alone. They are the [`runs`] whose language is not
+    /// the set one, with the set language as [`Hints::fallback`].
+    Skip,
+    /// Check everything, but do not report a word as misspelled when another installed language
+    /// knows it (see [`known_to_another`]).
+    AcceptWords,
+}
+
+/// Whether a word the set language does not know is known to another language. `span` holds the
+/// word's character offsets, and `others` the words each other language that was asked about the
+/// same text does not know. A language that was not asked is not in `others`.
+pub fn known_to_another(span: (usize, usize), others: &[&[(usize, usize)]]) -> bool {
+    others.iter().any(|unknown| {
+        !unknown
+            .iter()
+            .any(|other| other.0 < span.1 && span.0 < other.1)
+    })
+}
+
+/// The languages a host has, for [`languages_of`].
+pub trait Languages {
+    /// How sure each installed plugin is that `text` is in its language. Plugins that cannot
+    /// tell are left out. Must not load a plugin's dictionary.
+    fn detect(&mut self, text: &str) -> Vec<Detected>;
+    /// What `language` (never English) makes of `text`, or `None` if it cannot be asked.
+    fn evidence(&mut self, language: &str, text: &str) -> Option<Evidence>;
+    /// What English makes of `text`.
+    fn english(&mut self, text: &str) -> Evidence;
+}
+
+/// The language of one piece of text. `surrounding` is the language of the text around it.
+pub fn language_of(
+    text: &str,
+    fallback: &str,
+    previous: Option<&str>,
+    surrounding: Option<&str>,
+    languages: &mut impl Languages,
+) -> String {
+    let hints = Hints {
+        fallback: fallback.to_owned(),
+        previous: previous.map(str::to_owned),
+        surrounding: surrounding.map(str::to_owned),
+        detected: languages.detect(text),
+    };
+    let evidence: Vec<(String, Evidence)> = hints
+        .candidates()
+        .into_iter()
+        .filter_map(|id| {
+            let e = languages.evidence(&id, text)?;
+            Some((id, e))
+        })
+        .collect();
+    choose(&hints, word_count(text), languages.english(text), &evidence)
+}
+
+/// The languages of a whole text, sentence by sentence.
+///
+/// Each paragraph is decided first, as one piece, with `previous` (the language the field or
+/// document had before). A sentence is then decided by its own words, with the language of its
+/// paragraph among the candidates.
+pub fn languages_of(
+    text: &str,
+    fallback: &str,
+    previous: Option<&str>,
+    languages: &mut impl Languages,
+) -> Vec<Run> {
+    let all = sentences(text);
+    let mut chosen: Vec<String> = Vec::with_capacity(all.len());
+    let mut i = 0;
+    while i < all.len() {
+        let paragraph = all[i].paragraph;
+        let count = all[i..]
+            .iter()
+            .take_while(|s| s.paragraph == paragraph)
+            .count();
+        let whole = Sentence {
+            start: all[i].start,
+            end: all[i + count - 1].end,
+            paragraph,
+        };
+        let of_paragraph = language_of(&whole.of(text), fallback, previous, None, languages);
+        if count == 1 {
+            chosen.push(of_paragraph);
+        } else {
+            for sentence in &all[i..i + count] {
+                chosen.push(language_of(
+                    &sentence.of(text),
+                    fallback,
+                    None,
+                    Some(&of_paragraph),
+                    languages,
+                ));
+            }
+        }
+        i += count;
+    }
+    runs(text.chars().count(), &all, &chosen)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hints(fallback: &str, detected: &[(&str, f32)]) -> Hints {
+        Hints {
+            fallback: fallback.to_owned(),
+            detected: detected
+                .iter()
+                .map(|(language, confidence)| Detected {
+                    language: (*language).to_owned(),
+                    confidence: *confidence,
+                })
+                .collect(),
+            ..Hints::default()
+        }
+    }
+
+    fn e(words: usize, unknown: usize) -> Evidence {
+        Evidence {
+            words,
+            unknown,
+            only_diacritics_missing: false,
+        }
+    }
+
+    fn ev(list: &[(&str, Evidence)]) -> Vec<(String, Evidence)> {
+        list.iter().map(|(id, e)| ((*id).to_owned(), *e)).collect()
+    }
+
+    #[test]
+    fn counts_words_not_numbers() {
+        assert_eq!(word_count("Dnes o 5. hodine – 3 ľudia."), 4);
+    }
+
+    #[test]
+    fn recognized_is_the_surest_plugin_that_is_sure_enough() {
+        assert_eq!(hints("sk", &[("de", 0.4)]).recognized(), None);
+        assert_eq!(
+            hints("sk", &[("de", 0.6), ("sk", 0.9), ("nl", 0.85)]).recognized(),
+            Some("sk")
+        );
+    }
+
+    #[test]
+    fn candidates_are_fallback_surroundings_and_recognized_plugins_only() {
+        let mut h = hints("sk", &[("de", 0.9), ("nl", 0.2), ("sk", 0.6)]);
+        h.surrounding = Some("en".into());
+        h.previous = Some("cs".into());
+        assert_eq!(h.candidates(), ["sk", "cs", "de"]);
+        assert!(hints("en", &[]).candidates().is_empty());
+    }
+
+    #[test]
+    fn a_recognized_text_is_in_the_plugins_language() {
+        let h = hints("en", &[("sk", 0.9)]);
+        assert_eq!(choose(&h, 12, e(12, 9), &ev(&[("sk", e(12, 1))])), "sk");
+    }
+
+    #[test]
+    fn a_plugin_that_is_wrong_about_a_text_is_overruled_by_its_words() {
+        // The plugin says Slovak, but knows none of the words and English knows them all.
+        let h = hints("sk", &[("sk", 0.6)]);
+        assert_eq!(choose(&h, 4, e(4, 0), &ev(&[("sk", e(4, 4))])), "en");
+        // Another candidate knows them better than English does.
+        let h = hints("sk", &[("sk", 0.6), ("de", 0.6)]);
+        assert_eq!(
+            choose(&h, 6, e(6, 3), &ev(&[("sk", e(6, 5)), ("de", e(6, 0))])),
+            "de"
+        );
+    }
+
+    #[test]
+    fn short_english_in_a_slovak_field_is_english() {
+        // "I agree": Slovak knows neither word... one unknown word would be a typo.
+        let h = hints("sk", &[]);
+        assert_eq!(choose(&h, 2, e(2, 0), &ev(&[("sk", e(2, 2))])), "en");
+        assert_eq!(choose(&h, 2, e(2, 0), &ev(&[("sk", e(2, 1))])), "en");
+    }
+
+    #[test]
+    fn short_slovak_stays_slovak() {
+        let h = hints("sk", &[]);
+        // English knows none of it.
+        assert_eq!(choose(&h, 3, e(3, 3), &ev(&[("sk", e(3, 0))])), "sk");
+        // One typo, English does not know the words either.
+        assert_eq!(choose(&h, 3, e(3, 2), &ev(&[("sk", e(3, 1))])), "sk");
+    }
+
+    #[test]
+    fn missing_diacritics_do_not_make_a_text_english() {
+        // "Dam to": English knows both words, Slovak misses only the accent of one.
+        let h = hints("sk", &[]);
+        let sk = Evidence {
+            words: 2,
+            unknown: 1,
+            only_diacritics_missing: true,
+        };
+        assert_eq!(choose(&h, 2, e(2, 0), &ev(&[("sk", sk)])), "sk");
+    }
+
+    #[test]
+    fn english_fallback_needs_english_not_to_know_the_words() {
+        let h = hints("en", &[]);
+        // German knows the words of a simple English sentence too.
+        assert_eq!(choose(&h, 5, e(5, 0), &ev(&[("de", e(5, 0))])), "en");
+        // English knows few, the other language most.
+        assert_eq!(choose(&h, 5, e(5, 4), &ev(&[("sk", e(5, 0))])), "sk");
+        // Nobody was asked.
+        assert_eq!(choose(&h, 5, e(5, 4), &[]), "en");
+    }
+
+    #[test]
+    fn a_long_text_no_plugin_recognized_is_english_unless_its_words_say_otherwise() {
+        let h = hints("sk", &[]);
+        assert_eq!(choose(&h, 12, e(12, 1), &ev(&[("sk", e(12, 10))])), "en");
+        assert_eq!(choose(&h, 12, e(12, 10), &ev(&[("sk", e(12, 1))])), "sk");
+    }
+
+    #[test]
+    fn the_previous_language_is_kept_for_a_short_text_but_english_is_not() {
+        let mut h = hints("sk", &[]);
+        h.previous = Some("de".into());
+        let both = ev(&[("sk", e(3, 2)), ("de", e(3, 0))]);
+        assert_eq!(choose(&h, 3, e(3, 3), &both), "de");
+        // German does not know the words: back to the fallback.
+        let both = ev(&[("sk", e(3, 0)), ("de", e(3, 3))]);
+        assert_eq!(choose(&h, 3, e(3, 3), &both), "sk");
+        h.previous = Some("en".into());
+        assert_eq!(choose(&h, 3, e(3, 3), &ev(&[("sk", e(3, 0))])), "sk");
+    }
+
+    #[test]
+    fn a_fallback_that_cannot_be_asked_is_trusted() {
+        assert_eq!(choose(&hints("sk", &[]), 3, e(3, 3), &[]), "sk");
+    }
+
+    fn split(text: &str) -> Vec<(String, usize)> {
+        sentences(text)
+            .iter()
+            .map(|s| (s.of(text), s.paragraph))
+            .collect()
+    }
+
+    fn s(text: &str, paragraph: usize) -> (String, usize) {
+        (text.to_owned(), paragraph)
+    }
+
+    #[test]
+    fn splits_sentences_and_paragraphs() {
+        assert_eq!(
+            split("Prvá veta. Druhá veta!  \"Tretia?\" Štvrtá…\n\nNový odsek."),
+            [
+                s("Prvá veta.", 0),
+                s("Druhá veta!", 0),
+                s("\"Tretia?\"", 0),
+                s("Štvrtá…", 0),
+                s("Nový odsek.", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn does_not_split_after_numbers_or_before_small_letters() {
+        assert_eq!(
+            split("Prídem 5. Januára o 10.30 hod. a potom napr. zajtra."),
+            [s("Prídem 5. Januára o 10.30 hod. a potom napr. zajtra.", 0)]
+        );
+    }
+
+    #[test]
+    fn a_line_break_inside_a_sentence_is_a_space() {
+        assert_eq!(
+            split("Toto je dlhá veta, ktorá\npokračuje na Druhom riadku.\nA toto je ďalšia."),
+            [
+                s("Toto je dlhá veta, ktorá\npokračuje na Druhom riadku.", 0),
+                s("A toto je ďalšia.", 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn list_items_and_lines_after_a_colon_are_sentences() {
+        assert_eq!(
+            split("Treba kúpiť:\n- chlieb\n- mlieko\n1. vajcia\n---\n\n42\n\nKoniec"),
+            [
+                s("Treba kúpiť:", 0),
+                s("- chlieb", 0),
+                s("- mlieko", 0),
+                s("1. vajcia", 0),
+                s("Koniec", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn offsets_are_in_characters() {
+        let text = "Ďakujem veľmi. Čau!";
+        let all = sentences(text);
+        assert_eq!((all[1].start, all[1].end), (15, 19));
+        assert!(sentences("").is_empty() && sentences(" \n 12 \n").is_empty());
+    }
+
+    #[test]
+    fn runs_cover_the_text_and_join_neighbours() {
+        let text = "Ahoj Peter. Hello John. How are you?\n\nDobre.";
+        let all = sentences(text);
+        let languages = ["sk", "en", "en", "sk"].map(String::from);
+        let r = runs(text.chars().count(), &all, &languages);
+        assert_eq!(
+            r,
+            [
+                Run {
+                    start: 0,
+                    end: 12,
+                    language: "sk".into()
+                },
+                Run {
+                    start: 12,
+                    end: 38,
+                    language: "en".into()
+                },
+                Run {
+                    start: 38,
+                    end: 44,
+                    language: "sk".into()
+                },
+            ]
+        );
+        assert!(runs(3, &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn a_word_is_accepted_when_another_language_knows_it() {
+        let de: &[(usize, usize)] = &[(0, 4)];
+        let en: &[(usize, usize)] = &[(10, 14)];
+        assert!(known_to_another((0, 4), &[de, en]));
+        assert!(!known_to_another((0, 4), &[de]));
+        assert!(!known_to_another((0, 4), &[]));
+        // Languages split words differently; a word that overlaps an unknown one is unknown.
+        assert!(!known_to_another((2, 6), &[de]));
+    }
+
+    #[test]
+    fn the_setting_is_written_in_kebab_case() {
+        assert_eq!(
+            serde_json::to_string(&OtherLanguageText::AcceptWords).unwrap(),
+            "\"accept-words\""
+        );
+        assert_eq!(OtherLanguageText::default(), OtherLanguageText::Check);
+    }
+
+    /// Slovak knows words with Slovak letters and a few more, German words from a short list,
+    /// English the rest.
+    struct Fake {
+        asked: Vec<(String, String)>,
+    }
+
+    const SLOVAK: &[&str] = &[
+        "ahoj", "ako", "sa", "dnes", "dobre", "som", "bol", "v", "meste",
+    ];
+    const GERMAN: &[&str] = &["guten", "morgen", "wie", "geht", "es", "dir", "heute"];
+
+    fn words(text: &str) -> Vec<String> {
+        text.split(|c: char| !c.is_alphabetic())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    }
+
+    fn count(text: &str, knows: impl Fn(&str) -> bool) -> Evidence {
+        let w = words(text);
+        Evidence {
+            words: w.len(),
+            unknown: w.iter().filter(|w| !knows(w)).count(),
+            only_diacritics_missing: false,
+        }
+    }
+
+    impl Languages for Fake {
+        fn detect(&mut self, text: &str) -> Vec<Detected> {
+            let german = count(text, |w| GERMAN.contains(&w));
+            if german.words >= 3 && german.unknown == 0 {
+                vec![Detected {
+                    language: "de".into(),
+                    confidence: 0.9,
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+        fn evidence(&mut self, language: &str, text: &str) -> Option<Evidence> {
+            self.asked.push((language.to_owned(), text.to_owned()));
+            match language {
+                "sk" => Some(count(text, |w| !w.is_ascii() || SLOVAK.contains(&w))),
+                "de" => Some(count(text, |w| GERMAN.contains(&w))),
+                _ => None,
+            }
+        }
+        fn english(&mut self, text: &str) -> Evidence {
+            count(text, |w| {
+                w.is_ascii() && !SLOVAK.contains(&w) && !GERMAN.contains(&w)
+            })
+        }
+    }
+
+    #[test]
+    fn a_text_is_decided_sentence_by_sentence() {
+        let text = "Ahoj, ako sa dnes máš? This is an English sentence here. Dobre som bol v \
+                    meste.\n\nGuten Morgen, wie geht es dir heute?";
+        let mut fake = Fake { asked: Vec::new() };
+        let languages: Vec<(String, String)> = languages_of(text, "sk", None, &mut fake)
+            .into_iter()
+            .map(|r| {
+                let piece: String = text.chars().skip(r.start).take(r.end - r.start).collect();
+                (r.language, piece.trim().to_owned())
+            })
+            .collect();
+        assert_eq!(
+            languages,
+            [
+                ("sk".to_owned(), "Ahoj, ako sa dnes máš?".to_owned()),
+                (
+                    "en".to_owned(),
+                    "This is an English sentence here.".to_owned()
+                ),
+                ("sk".to_owned(), "Dobre som bol v meste.".to_owned()),
+                (
+                    "de".to_owned(),
+                    "Guten Morgen, wie geht es dir heute?".to_owned()
+                ),
+            ]
+        );
+        // German is asked only about the text its plugin recognized.
+        assert!(
+            fake.asked
+                .iter()
+                .filter(|(language, _)| language == "de")
+                .all(|(_, text)| text.starts_with("Guten"))
+        );
+    }
+}
