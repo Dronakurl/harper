@@ -275,14 +275,24 @@ impl LoadedPlugin {
                 answer.unknown.retain(|w| w.start <= w.end && w.end <= len);
                 Ok(answer)
             }
-            // `None`: the plugin cannot tell. `invalid request`: it does not know the method.
-            Ok(None) | Err(Error::Plugin(_)) => {
-                let mut request = LintRequest::plain(text);
-                request.user_words = user_words;
-                Ok(UnknownWords::from_lints(text, &self.lint(&request)?))
+            // `None`: the plugin cannot tell. `invalid request`: it is older than the method and
+            // does not know it. Any other failure is a failure, not a reason to lint instead.
+            Ok(None) => self.unknown_words_from_lints(text, user_words),
+            Err(Error::Plugin(e)) if e.starts_with("invalid request") => {
+                self.unknown_words_from_lints(text, user_words)
             }
             Err(e) => Err(e),
         }
+    }
+
+    fn unknown_words_from_lints(
+        &self,
+        text: &str,
+        user_words: Option<Vec<String>>,
+    ) -> Result<UnknownWords> {
+        let mut request = LintRequest::plain(text);
+        request.user_words = user_words;
+        Ok(UnknownWords::from_lints(text, &self.lint(&request)?))
     }
 
     /// Calls `f` with every word the plugin knows, in the plugin's order, asking for

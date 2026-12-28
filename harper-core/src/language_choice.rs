@@ -22,6 +22,15 @@
 //!
 //! [`languages_of`] does all of this for a host that can ask its plugins synchronously
 //! (see [`Languages`]).
+//!
+//! # Known weak case
+//!
+//! A text in a plugin's language where English is the language to assume. Nothing points to the
+//! plugin's language, so a sentence is taken for English unless it is long enough for the plugin
+//! to recognize it or the plugin knows every word of it; a short sentence with a typo or a name
+//! in it is not. In our measurement 83 % of the Slovak sentences inside English paragraphs and
+//! 88 % of those in Slovak paragraphs got the right language that way, against 92 % with Slovak
+//! as the language to assume.
 
 use serde::{Deserialize, Serialize};
 
