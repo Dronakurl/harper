@@ -292,7 +292,11 @@ impl LoadedPlugin {
     ) -> Result<UnknownWords> {
         let mut request = LintRequest::plain(text);
         request.user_words = user_words;
-        Ok(UnknownWords::from_lints(text, &self.lint(&request)?))
+        Ok(UnknownWords::from_lints(
+            text,
+            &self.lint(&request)?,
+            &self.info.name,
+        ))
     }
 
     /// Calls `f` with every word the plugin knows, in the plugin's order, asking for

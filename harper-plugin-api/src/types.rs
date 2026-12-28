@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use unicode_script::{Script, UnicodeScript};
 
 use serde::{Deserialize, Serialize};
 
@@ -163,7 +164,15 @@ impl UnknownWords {
     /// answer [`Request::UnknownWords`]: every spelling lint is an unknown word, and a word
     /// misses only its diacritics when a suggestion differs from it in nothing else. Words are
     /// counted by whitespace, without numbers and lone punctuation.
-    pub fn from_lints(text: &str, lints: &[PluginLint]) -> Self {
+    ///
+    /// `language_name` is [`PluginInfo::name`], the name of the language in the language itself.
+    /// A plugin may leave words in another script alone (a Ukrainian one says nothing about
+    /// Latin letters), and no spelling lints would then pass for a text it knows completely. So
+    /// when the text has no letter in a script of that name, every word counts as unknown.
+    pub fn from_lints(text: &str, lints: &[PluginLint], language_name: &str) -> Self {
+        if let Some(foreign) = Self::in_a_foreign_script(text, language_name) {
+            return foreign;
+        }
         let chars: Vec<char> = text.chars().collect();
         let unknown = lints
             .iter()
@@ -192,9 +201,60 @@ impl UnknownWords {
         }
     }
 
+    /// Every word of `text` as unknown, if the text has letters but none in a script that
+    /// `language_name` is written in.
+    fn in_a_foreign_script(text: &str, language_name: &str) -> Option<Self> {
+        let own: Vec<Script> = language_name.chars().filter_map(script_of).collect();
+        let foreign = |c: char| script_of(c).is_some_and(|s| !own.contains(&s));
+        if own.is_empty()
+            || !text.chars().any(foreign)
+            || text.chars().any(|c| !foreign(c) && script_of(c).is_some())
+        {
+            return None;
+        }
+        let mut unknown = Vec::new();
+        let mut start = None;
+        for (at, c) in text.chars().chain([' ']).enumerate() {
+            match (c.is_whitespace(), start) {
+                (false, None) => start = Some((at, c.is_alphabetic())),
+                (false, Some((from, _))) if c.is_alphabetic() => start = Some((from, true)),
+                (true, Some((from, is_word))) => {
+                    if is_word {
+                        unknown.push(UnknownWord {
+                            start: from,
+                            end: at,
+                            only_diacritics_missing: false,
+                        });
+                    }
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        Some(Self {
+            words: unknown.len(),
+            unknown,
+        })
+    }
+
     /// Whether there are unknown words and each of them misses only its diacritics.
     pub fn only_diacritics_missing(&self) -> bool {
         !self.unknown.is_empty() && self.unknown.iter().all(|w| w.only_diacritics_missing)
+    }
+}
+
+/// The script a letter belongs to, with the scripts that Chinese, Japanese and Korean mix
+/// taken as one. `None` for what is no letter or belongs to no script of its own.
+fn script_of(c: char) -> Option<Script> {
+    if !c.is_alphabetic() {
+        return None;
+    }
+    match c.script() {
+        Script::Common | Script::Inherited | Script::Unknown => None,
+        Script::Hiragana | Script::Katakana | Script::Hangul | Script::Bopomofo => {
+            Some(Script::Han)
+        }
+        script => Some(script),
     }
 }
 

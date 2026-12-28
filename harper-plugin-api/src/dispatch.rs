@@ -217,11 +217,39 @@ mod tests {
             lint((7, 10), "Spelling", "xyl"),
             lint((4, 6), "Style", "ten"),
         ];
-        let u = crate::UnknownWords::from_lints("Dam to xyz 12 –", &lints);
+        let u = crate::UnknownWords::from_lints("Dam to xyz 12 –", &lints, "Slovenčina");
         assert_eq!(u.words, 3);
         assert_eq!(u.unknown.len(), 2);
         assert!(u.unknown[0].only_diacritics_missing && !u.unknown[1].only_diacritics_missing);
         assert!(!u.only_diacritics_missing());
+    }
+
+    #[test]
+    fn a_text_in_another_script_is_unknown_to_a_plugin_without_the_method() {
+        // No lints: the plugin leaves Latin letters alone.
+        let u = crate::UnknownWords::from_lints("Heute regnet es stark. 12 –", &[], "Українська");
+        assert_eq!(u.words, 4);
+        let spans: Vec<_> = u.unknown.iter().map(|w| (w.start, w.end)).collect();
+        assert_eq!(spans, [(0, 5), (6, 12), (13, 15), (16, 22)]);
+        assert!(!u.only_diacritics_missing());
+        // One word in the plugin's script, and the lints are believed again.
+        let u = crate::UnknownWords::from_lints("Сьогодні Windows не працює.", &[], "Українська");
+        assert_eq!((u.words, u.unknown.len()), (4, 0));
+        // A name with no letters of a script, or kana under a name in Han, takes nothing away.
+        assert!(
+            crate::UnknownWords::from_lints("Dnes prší.", &[], "")
+                .unknown
+                .is_empty()
+        );
+        assert!(
+            crate::UnknownWords::from_lints("きょうは", &[], "日本語")
+                .unknown
+                .is_empty()
+        );
+        assert_eq!(
+            crate::UnknownWords::from_lints("12 – 5", &[], "Українська").words,
+            0
+        );
     }
 
     #[test]
