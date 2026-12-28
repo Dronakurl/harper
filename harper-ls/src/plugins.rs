@@ -242,9 +242,13 @@ mod imp {
                 .iter()
                 .find_map(|name| plugin.info().dialect_named(name).map(|d| d.id.clone()));
             // `FlatConfig` serializes as a plain `rule -> Option<bool>` map, as does `PluginConfig`.
-            let config = serde_json::to_value(config)
+            let set = serde_json::to_value(config)
                 .and_then(serde_json::from_value::<PluginConfig>)
                 .unwrap_or_default();
+            // A plugin keeps what it was last told, so every request names all of its rules:
+            // one whose setting was removed is back at its default.
+            let mut config = plugin.default_config().unwrap_or_default();
+            config.extend(set.into_iter().filter(|(_, enabled)| enabled.is_some()));
             Some(PluginLinter {
                 plugin,
                 format,
@@ -274,6 +278,12 @@ mod imp {
         #[cfg(test)]
         pub fn dialect(&self) -> Option<&str> {
             self.dialect.as_deref()
+        }
+
+        /// The rules the plugin is told about.
+        #[cfg(test)]
+        pub fn config(&self) -> &PluginConfig {
+            &self.config
         }
 
         /// Lint only the given `(start, end)` character ranges of the document, as plain text.
@@ -549,6 +559,33 @@ mod tests {
         assert_eq!(dialect(&[]), None);
         assert_eq!(dialect(&["Klingon", "Standard"]), Some("std".to_owned()));
         assert_eq!(dialect(&["", "xx"]), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A plugin keeps the rules it was told about, so a rule the settings no longer name has
+    /// to be sent at its default.
+    #[test]
+    fn every_rule_of_the_plugin_is_sent_to_it() {
+        let Some(dir) = install_echo() else { return };
+        let registry = PluginRegistry::new();
+        let sent = |settings: &FlatConfig| {
+            let linter = registry
+                .linter_for("xx", &dir, "plain", settings, vec![], &[])
+                .unwrap();
+            let rule = |name: &str| linter.config().get(name).copied().flatten();
+            (rule("Teh"), rule("Repeat"), rule("Shout"))
+        };
+        let defaults = (Some(true), Some(true), Some(false));
+        assert_eq!(sent(&FlatConfig::default()), defaults);
+
+        let mut settings = FlatConfig::default();
+        settings.set_rule_enabled("Teh", false);
+        settings.set_rule_enabled("Shout", true);
+        assert_eq!(sent(&settings), (Some(false), Some(true), Some(true)));
+
+        settings.unset_rule_enabled("Teh");
+        settings.unset_rule_enabled("Shout");
+        assert_eq!(sent(&settings), defaults);
         let _ = std::fs::remove_dir_all(dir);
     }
 
