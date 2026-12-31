@@ -231,7 +231,7 @@ impl SuggestionHints {
     ///
     /// `TRY` lists lowercase letters, so both words are compared and looked up in
     /// lowercase: `Hause` for `Mause` ranks by the position of `h`.
-    pub(crate) fn try_rank(&self, misspelled: &[char], candidate: &[char]) -> usize {
+    pub fn try_rank(&self, misspelled: &[char], candidate: &[char]) -> usize {
         let lower = |c: &char| c.to_lowercase().next().unwrap_or(*c);
         let fallback = self.try_chars.chars().count();
         let differing = misspelled
@@ -253,7 +253,7 @@ impl SuggestionHints {
     ///
     /// Suggestions containing a space (`REP alot a_lot`) are not produced,
     /// since a suggestion has to be a single dictionary word.
-    pub(crate) fn generate_candidates<'a, D: Dictionary + ?Sized>(
+    pub fn generate_candidates<'a, D: Dictionary + ?Sized>(
         &self,
         misspelled: &[char],
         dictionary: &'a D,
