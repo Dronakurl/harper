@@ -1,6 +1,6 @@
 import path from 'node:path';
 import type { BrowserContext, Page } from '@playwright/test';
-import { expect, pathToExtension, test } from './fixtures';
+import { expect, test } from './fixtures';
 import {
 	assertPageHasNHighlights,
 	getBackground,
@@ -80,6 +80,7 @@ test.describe('bundled language plugin', () => {
 	test('a plugin the user adds replaces the bundled one until it is removed', async ({
 		context,
 		page,
+		pathToExtension,
 	}) => {
 		// The same file the build bundled, now added by the user.
 		await openOptions(context, page);

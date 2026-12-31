@@ -5,7 +5,7 @@ import type {
 	PluginDialectInfo,
 	StructuredLintConfig,
 } from 'harper.js';
-import type { UnpackedLintGroups } from 'lint-framework';
+import type { SuggestionAction, UnpackedLintGroups } from 'lint-framework';
 import type { InstalledPlugin } from './pluginStore';
 
 export type Request =
@@ -48,6 +48,8 @@ export type Request =
 	| SetReviewedRequest
 	| OpenReportErrorRequest
 	| PostFormDataRequest
+	| SubmitSuggestionActionRequest
+	| SubmitSuggestionFeedbackRequest
 	| GetWeirpacksRequest
 	| AddWeirpackRequest
 	| RemoveWeirpackRequest;
@@ -76,6 +78,8 @@ export type Response =
 	| GetInstalledOnResponse
 	| GetReviewedResponse
 	| PostFormDataResponse
+	| SubmitSuggestionActionResponse
+	| SubmitSuggestionFeedbackResponse
 	| GetWeirpacksResponse;
 
 export type LintRequest = {
@@ -411,6 +415,31 @@ export type PostFormDataRequest = {
 	kind: 'postFormData';
 	url: string;
 	formData: Record<string, string>;
+};
+
+export type SubmitSuggestionActionRequest = {
+	kind: 'submitSuggestionAction';
+	ruleId: string;
+	action: SuggestionAction;
+	context?: string;
+};
+
+export type SubmitSuggestionActionResponse = {
+	kind: 'submitSuggestionAction';
+	success: boolean;
+};
+
+export type SubmitSuggestionFeedbackRequest = {
+	kind: 'submitSuggestionFeedback';
+	ruleId: string;
+	rating: number;
+	comment: string;
+	context?: string;
+};
+
+export type SubmitSuggestionFeedbackResponse = {
+	kind: 'submitSuggestionFeedback';
+	success: boolean;
 };
 
 export type WeirpackMeta = {
