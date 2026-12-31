@@ -357,7 +357,7 @@ pub fn lint(
             input_jobs.push(InputJob {
                 batch_mode: false,
                 parent_input_id: String::new(),
-                input: user_input.clone(),
+                input: user_input,
             });
         }
     }
@@ -588,7 +588,6 @@ fn final_report(
 
 // Note: This must be kept synchronized with:
 // packages/lint-framework/src/lint/lintKindColor.ts
-// packages/web/src/lib/lintKindColor.ts
 // This can be removed when issue #1991 is resolved.
 fn lint_kind_to_rgb() -> &'static [(LintKind, (u8, u8, u8))] {
     &[

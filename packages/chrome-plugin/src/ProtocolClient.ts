@@ -5,7 +5,7 @@ import type {
 	PluginDialectInfo,
 	StructuredLintConfig,
 } from 'harper.js';
-import type { UnpackedLintGroups } from 'lint-framework';
+import type { SuggestionAction, UnpackedLintGroups } from 'lint-framework';
 import { LRUCache } from 'lru-cache';
 import type { InstalledPlugin } from './pluginStore';
 import type {
@@ -13,6 +13,9 @@ import type {
 	DomainStatus,
 	Hotkey,
 	SetDomainStatusResponse,
+	SubmitSuggestionActionRequest,
+	SubmitSuggestionFeedbackRequest,
+	SubmitSuggestionFeedbackResponse,
 	WeirpackMeta,
 } from './protocol';
 
@@ -54,6 +57,20 @@ export default class ProtocolClient {
 	/** Forget cached lint results, because a setting that changes them was updated. */
 	public static clearLintCache(): void {
 		this.lintCache.clear();
+	}
+
+	/**
+	 * Wake the background so the browser does not suspend it while a page is open.
+	 * Deliberately bypasses `lintCache`: a cached ping would reach the background
+	 * only once per cache TTL, which is longer than the browser's idle timeout.
+	 */
+	public static async keepAlive(): Promise<void> {
+		await chrome.runtime.sendMessage({
+			kind: 'lint',
+			text: '',
+			domain: 'example.com',
+			options: {},
+		});
 	}
 
 	public static async getLintConfig(): Promise<LintConfig> {
@@ -276,6 +293,37 @@ export default class ProtocolClient {
 		formData: Record<string, string>,
 	): Promise<boolean> {
 		return (await chrome.runtime.sendMessage({ kind: 'postFormData', url, formData })).success;
+	}
+
+	public static async submitSuggestionAction(
+		ruleId: string,
+		action: SuggestionAction,
+		context?: string,
+	): Promise<void> {
+		const request: SubmitSuggestionActionRequest = {
+			kind: 'submitSuggestionAction',
+			ruleId,
+			action,
+			context,
+		};
+		await chrome.runtime.sendMessage(request);
+	}
+
+	public static async submitSuggestionFeedback(
+		ruleId: string,
+		rating: number,
+		comment: string,
+		context?: string,
+	): Promise<boolean> {
+		const request: SubmitSuggestionFeedbackRequest = {
+			kind: 'submitSuggestionFeedback',
+			ruleId,
+			rating,
+			comment,
+			context,
+		};
+		const response: SubmitSuggestionFeedbackResponse = await chrome.runtime.sendMessage(request);
+		return response?.success === true;
 	}
 
 	public static async getWeirpacks(): Promise<WeirpackMeta[]> {
