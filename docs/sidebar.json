@@ -24,6 +24,14 @@
 			"description": "Use Harper in your editor, your browser, and the other places you write.",
 			"items": [
 				{
+					"title": "Other Languages",
+					"page": "integrations/language-plugins"
+				},
+				{
+					"title": "Language Plugins",
+					"page": "integrations/available-languages"
+				},
+				{
 					"title": "Obsidian",
 					"page": "integrations/obsidian"
 				},
