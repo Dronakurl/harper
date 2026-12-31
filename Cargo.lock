@@ -3060,6 +3060,8 @@ dependencies = [
  "harper-core",
  "serde",
  "serde_json",
+ "unicode-normalization",
+ "unicode-script",
 ]
 
 [[package]]
