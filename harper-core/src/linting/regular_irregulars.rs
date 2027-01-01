@@ -82,7 +82,7 @@ impl<D: Dictionary> ExprLinter for RegularIrregulars<D> {
                 irregulars, word
             ),
             suggestions,
-            priority: 62, // higher priority (lower number) than `SpellCheck` (which is 63)
+            priority: 31,
         })
     }
 }
@@ -361,6 +361,16 @@ mod tests {
                 "Rune is a TUI editor, so I feeded the same terminal sequences to the old and new apps.",
                 crate::linting::LintGroup::new_curated(FstDictionary::curated(), Dialect::American),
                 "Rune is a TUI editor, so I fed the same terminal sequences to the old and new apps.",
+            );
+        }
+
+        #[test]
+        fn dont_flag_slitted_adjective() {
+            use crate::linting::tests::assert_no_lints;
+
+            assert_no_lints(
+                "Peridot takes notes through slitted eyes.",
+                RegularIrregulars::new(FstDictionary::curated()),
             );
         }
 

@@ -1,5 +1,12 @@
-import type { Dialect, LintConfig, LintOptions, StructuredLintConfig } from 'harper.js';
-import type { UnpackedLintGroups } from 'lint-framework';
+import type {
+	Dialect,
+	LintConfig,
+	LintOptions,
+	PluginDialectInfo,
+	StructuredLintConfig,
+} from 'harper.js';
+import type { SuggestionAction, UnpackedLintGroups } from 'lint-framework';
+import type { InstalledPlugin } from './pluginStore';
 
 export type Request =
 	| LintRequest
@@ -9,6 +16,9 @@ export type Request =
 	| GetLintDescriptionsRequest
 	| SetDialectRequest
 	| GetDialectRequest
+	| GetLanguageRequest
+	| SetLanguageRequest
+	| SetPluginDialectRequest
 	| GetIsolateEnglishRequest
 	| SetIsolateEnglishRequest
 	| GetOpenSuggestionsOnHoverRequest
@@ -16,6 +26,9 @@ export type Request =
 	| GetDelayRequest
 	| SetDelayRequest
 	| SetDomainStatusRequest
+	| GetConfiguredDomainsRequest
+	| SetDefaultDomainsStatusRequest
+	| ResetDomainRequest
 	| SetDefaultStatusRequest
 	| GetDomainStatusRequest
 	| GetDefaultStatusRequest
@@ -35,6 +48,8 @@ export type Request =
 	| SetReviewedRequest
 	| OpenReportErrorRequest
 	| PostFormDataRequest
+	| SubmitSuggestionActionRequest
+	| SubmitSuggestionFeedbackRequest
 	| GetWeirpacksRequest
 	| AddWeirpackRequest
 	| RemoveWeirpackRequest;
@@ -44,13 +59,17 @@ export type Response =
 	| GetConfigResponse
 	| GetStructuredConfigResponse
 	| UnitResponse
+	| AddWeirpackResponse
 	| ClearIgnoredLintsResponse
 	| GetLintDescriptionsResponse
 	| GetDialectResponse
+	| GetLanguageResponse
 	| GetIsolateEnglishResponse
 	| GetOpenSuggestionsOnHoverResponse
 	| GetDelayResponse
 	| GetDomainStatusResponse
+	| SetDomainStatusResponse
+	| GetConfiguredDomainsResponse
 	| GetDefaultStatusResponse
 	| GetEnabledDomainsResponse
 	| GetUserDictionaryResponse
@@ -59,6 +78,8 @@ export type Response =
 	| GetInstalledOnResponse
 	| GetReviewedResponse
 	| PostFormDataResponse
+	| SubmitSuggestionActionResponse
+	| SubmitSuggestionFeedbackResponse
 	| GetWeirpacksResponse;
 
 export type LintRequest = {
@@ -99,6 +120,36 @@ export type SetConfigRequest = {
 export type SetDialectRequest = {
 	kind: 'setDialect';
 	dialect: Dialect;
+};
+
+export type GetLanguageRequest = {
+	kind: 'getLanguage';
+};
+
+export type GetLanguageResponse = {
+	kind: 'getLanguage';
+	/** The language being checked: `en`, or the id of a language plugin. */
+	language: string;
+	/** The language plugins installed in this browser. */
+	installed: InstalledPlugin[];
+	/** The stored language when no plugin for it is installed, so English is checked instead. */
+	missing: string | null;
+	/** The dialects of the language plugin being checked; empty for English and for a plugin
+	 * without dialects (English dialects are `getDialect`'s). */
+	dialects: PluginDialectInfo[];
+	/** The id of the plugin dialect being checked, one of `dialects`; `null` when there are none. */
+	dialect: string | null;
+};
+
+export type SetLanguageRequest = {
+	kind: 'setLanguage';
+	language: string;
+};
+
+/** Check the language plugin being checked in its dialect with this id. */
+export type SetPluginDialectRequest = {
+	kind: 'setPluginDialect';
+	dialect: string;
 };
 
 export type GetOpenSuggestionsOnHoverRequest = {
@@ -172,6 +223,21 @@ export type GetDomainStatusResponse = {
 	enabled: boolean;
 };
 
+export type DomainStatus = {
+	domain: string;
+	enabled: boolean;
+	isDefault: boolean;
+};
+
+export type GetConfiguredDomainsRequest = {
+	kind: 'getConfiguredDomains';
+};
+
+export type GetConfiguredDomainsResponse = {
+	kind: 'getConfiguredDomains';
+	domains: DomainStatus[];
+};
+
 export type GetDefaultStatusRequest = {
 	kind: 'getDefaultStatus';
 };
@@ -196,6 +262,22 @@ export type SetDomainStatusRequest = {
 	enabled: boolean;
 	/** Dictates whether this should override a previous setting. */
 	overrideValue: boolean;
+};
+
+export type SetDomainStatusResponse = {
+	kind: 'setDomainStatus';
+	/** Whether the effective enable/disable state actually changed. */
+	changed: boolean;
+};
+
+export type SetDefaultDomainsStatusRequest = {
+	kind: 'setDefaultDomainsStatus';
+	enabled: boolean;
+};
+
+export type ResetDomainRequest = {
+	kind: 'resetDomain';
+	domain: string;
 };
 
 export type SetDefaultStatusRequest = {
@@ -245,9 +327,13 @@ export type SetReviewedRequest = {
 	reviewed: boolean;
 };
 
-/** Clear ignored suggestions across all websites without changing other settings. */
+/**
+ * Clear ignored suggestions across all websites without changing other settings: those of the
+ * current language, or with `allLanguages` those of every language.
+ */
 export type ClearIgnoredLintsRequest = {
 	kind: 'clearIgnoredLints';
+	allLanguages?: boolean;
 };
 
 export type ClearIgnoredLintsResponse = {
@@ -331,6 +417,31 @@ export type PostFormDataRequest = {
 	formData: Record<string, string>;
 };
 
+export type SubmitSuggestionActionRequest = {
+	kind: 'submitSuggestionAction';
+	ruleId: string;
+	action: SuggestionAction;
+	context?: string;
+};
+
+export type SubmitSuggestionActionResponse = {
+	kind: 'submitSuggestionAction';
+	success: boolean;
+};
+
+export type SubmitSuggestionFeedbackRequest = {
+	kind: 'submitSuggestionFeedback';
+	ruleId: string;
+	rating: number;
+	comment: string;
+	context?: string;
+};
+
+export type SubmitSuggestionFeedbackResponse = {
+	kind: 'submitSuggestionFeedback';
+	success: boolean;
+};
+
 export type WeirpackMeta = {
 	id: string;
 	name: string;
@@ -352,6 +463,12 @@ export type AddWeirpackRequest = {
 	kind: 'addWeirpack';
 	filename: string;
 	bytes: number[];
+};
+
+export type AddWeirpackResponse = {
+	kind: 'addWeirpack';
+	/** Why the Weirpack was not added; `null` when it was. */
+	error: string | null;
 };
 
 export type RemoveWeirpackRequest = {

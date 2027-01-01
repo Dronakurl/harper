@@ -44,7 +44,7 @@ impl ExprLinter for NobelNoble {
 
         let lint_kind = LintKind::Spelling;
         let message =
-            "Corrects `noble` to `Nobel` when referring to the Nobel Peace Prize".to_owned();
+            "Corrects `noble` to `Nobel` when referring to the Nobel Peace Prize.".to_owned();
 
         match toks.len() {
             5 => {
@@ -255,7 +255,6 @@ mod tests {
     // }
 
     #[test]
-    // #[ignore]
     fn noble_peace_prizes_across_years() {
         assert_suggestion_result(
             "Stories mention the Noble Peace Prizes across years.",

@@ -10,6 +10,7 @@ import isSubstack from '../isSubstack';
 import isWordPress from '../isWordPress';
 import ProtocolClient from '../ProtocolClient';
 import { createGoogleDocsBridgeSync, isGoogleDocsPage } from './googleDocs';
+import { startLanguageBadge } from './languageBadge';
 
 if (isWordPress() || isSubstack()) {
 	ProtocolClient.setDomainEnabled(window.location.hostname, true, false);
@@ -25,11 +26,23 @@ const fw = new LintFramework(
 		openOptions: () => ProtocolClient.openOptions(),
 		addToUserDictionary: (words) => ProtocolClient.addToUserDictionary(words),
 		reportError: (lint: UnpackedLint, ruleId: string) =>
-			ProtocolClient.openReportError(
-				padWithContext(lint.source, lint.span.start, lint.span.end, 15),
-				ruleId,
-				'',
-			),
+			ProtocolClient.openReportError(lintContext(lint), ruleId, ''),
+		feedback:
+			__SUGGESTION_FEEDBACK__ && __SUGGESTION_FEEDBACK__.starRatingOdds > 0
+				? {
+						starRatingOdds: __SUGGESTION_FEEDBACK__.starRatingOdds,
+						contextForLint: __SUGGESTION_FEEDBACK__.includeContext ? lintContext : undefined,
+						submit: ProtocolClient.submitSuggestionFeedback,
+					}
+				: undefined,
+		submitSuggestionAction: __SUGGESTION_FEEDBACK__?.suggestionActionsEnabled
+			? (ruleId, action, lint) =>
+					ProtocolClient.submitSuggestionAction(
+						ruleId,
+						action,
+						__SUGGESTION_FEEDBACK__?.includeContext ? lintContext(lint) : undefined,
+					)
+			: undefined,
 		setRuleEnabled: async (ruleId, enabled) => {
 			await ProtocolClient.setRuleEnabled(ruleId, enabled);
 			fw.update();
@@ -44,17 +57,77 @@ ProtocolClient.getOpenSuggestionsOnHover()
 
 const syncGoogleDocsBridge = createGoogleDocsBridgeSync(fw);
 
-function padWithContext(source: string, start: number, end: number, contextLength: number): string {
+/** Stored settings that change which lints the background returns for the same text. */
+const LINT_SETTING_KEYS = [
+	'dialect',
+	'ignoredLints',
+	'isolateEnglish',
+	'language',
+	'lintConfig',
+	'userDictionary',
+	'weirpacks',
+];
+
+/** A language plugin keeps its own copy of some settings under `<name>:<language>`. */
+function isLintSettingKey(key: string): boolean {
+	return LINT_SETTING_KEYS.includes(key.split(':')[0]);
+}
+
+// Settings are usually changed on the options page, which clears its own lint cache, not this one.
+// Without this, unchanged text here would keep its old lints until the cache entry expires.
+chrome.storage.onChanged.addListener((changes, areaName) => {
+	if (areaName === 'local' && Object.keys(changes).some(isLintSettingKey)) {
+		ProtocolClient.clearLintCache();
+		fw.update();
+	}
+});
+
+if (!isGoogleDocsPage()) {
+	startLanguageBadge(
+		async () => {
+			const { language, installed } = await ProtocolClient.getLanguage();
+			// With English only there is no choice to show.
+			if (installed.length === 0) {
+				return { code: '', label: '' };
+			}
+			const plugin = installed.find((p) => p.id === language);
+			return {
+				code: language.toUpperCase(),
+				label: language === 'en' ? 'English' : (plugin?.name ?? language),
+			};
+		},
+		// Not ProtocolClient.getDomainEnabled(): that also clears the lint cache, on every focus.
+		async () =>
+			(
+				await chrome.runtime.sendMessage({
+					kind: 'getDomainStatus',
+					domain: window.location.hostname,
+				})
+			).enabled,
+	);
+}
+
+/** Use the flagged text and up to 15 characters on each side, as in manual lint reports. */
+function lintContext({ source, span: { start, end } }: UnpackedLint): string {
 	const normalizedStart = Math.max(0, Math.min(start, source.length));
 	const normalizedEnd = Math.max(normalizedStart, Math.min(end, source.length));
-	const contextStart = Math.max(0, normalizedStart - contextLength);
-	const contextEnd = Math.min(source.length, normalizedEnd + contextLength);
+	const contextStart = Math.max(0, normalizedStart - 15);
+	const contextEnd = Math.min(source.length, normalizedEnd + 15);
 
 	return source.slice(contextStart, contextEnd);
 }
 
+// Firefox suspends an idle event page after 30 seconds. One ping every 20 seconds from the top
+// frame of each tab keeps it alive; pinging from every frame on every tick costs real CPU on pages
+// with many iframes.
+const KEEP_ALIVE_INTERVAL_MS = 20_000;
+let lastKeepAlive = 0;
+
 const keepAliveCallback = () => {
-	ProtocolClient.lint('', 'example.com', {});
+	if (window === window.top && Date.now() - lastKeepAlive >= KEEP_ALIVE_INTERVAL_MS) {
+		lastKeepAlive = Date.now();
+		ProtocolClient.keepAlive().catch(() => {});
+	}
 	void syncGoogleDocsBridge();
 
 	setTimeout(keepAliveCallback, 400);
@@ -213,7 +286,14 @@ function scan() {
 		const seenBlockContainers = new Set<Element>();
 
 		for (const leaf of leafs) {
-			if (leaf.parentElement?.closest('[contenteditable="false"],[disabled],[readonly]') != null) {
+			// Use `isContentEditable` rather than `closest('[contenteditable="false"]')`: editors
+			// such as the non-iframed block editor put editable blocks inside a non-editable wrapper.
+			const leafElement = leaf instanceof Element ? leaf : leaf.parentElement;
+			if (
+				!(leafElement instanceof HTMLElement) ||
+				!leafElement.isContentEditable ||
+				leafElement.closest('[disabled],[readonly]') != null
+			) {
 				continue;
 			}
 
@@ -230,6 +310,16 @@ function scan() {
 			}
 
 			fw.addTarget(blockContainer);
+		}
+
+		// An empty editor can be its own target before the host inserts paragraphs.
+		// Stop linting that ancestor once all its leaves belong to closer blocks.
+		if (
+			!element.matches('textarea, input') &&
+			!seenBlockContainers.has(element) &&
+			fw.hasTarget(element)
+		) {
+			void fw.removeTarget(element as HTMLElement);
 		}
 	});
 }

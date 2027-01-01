@@ -1,6 +1,6 @@
-mod email_address;
-mod hostname;
-mod url;
+pub mod email_address;
+pub mod hostname;
+pub mod url;
 
 use hostname::lex_hostname_token;
 use ordered_float::OrderedFloat;
@@ -83,7 +83,7 @@ pub fn lex_english_token(source: &[char]) -> FoundToken {
     .unwrap_or_else(lex_catch)
 }
 
-fn lex_word(source: &[char]) -> Option<FoundToken> {
+pub fn lex_word(source: &[char]) -> Option<FoundToken> {
     let is_apostrophe = |c: char| lex_punctuation(&[c]).is_some_and(|t| t.token.is_apostrophe());
 
     let mut end = source
@@ -105,7 +105,7 @@ fn lex_word(source: &[char]) -> Option<FoundToken> {
     }
 }
 
-fn lex_number(source: &[char]) -> Option<FoundToken> {
+pub fn lex_number(source: &[char]) -> Option<FoundToken> {
     if source.is_empty() {
         return None;
     }
@@ -114,7 +114,14 @@ fn lex_number(source: &[char]) -> Option<FoundToken> {
         return None;
     }
 
-    let end = source
+    // `f64::from_str` only accepts ASCII digits, '.', 'e'/'E' and signs after a leading digit, so a
+    // longer prefix can never parse.
+    let run = source
+        .iter()
+        .position(|c| !matches!(c, '0'..='9' | '.' | 'e' | 'E' | '+' | '-'))
+        .unwrap_or(source.len());
+
+    let end = source[..run]
         .iter()
         .enumerate()
         .rev()
@@ -148,7 +155,7 @@ fn lex_number(source: &[char]) -> Option<FoundToken> {
 
 // Often in comments we mention partial- or pseudo- regexes. Here's an example from Ghidra:
 // ([a-z0-9]+ only) - We previously flagged just the z0 in the middle of it.
-fn lex_regexish(src: &[char]) -> Option<FoundToken> {
+pub fn lex_regexish(src: &[char]) -> Option<FoundToken> {
     let l = src.len();
     let mut i = 0;
 
@@ -182,7 +189,7 @@ fn lex_regexish(src: &[char]) -> Option<FoundToken> {
     })
 }
 
-fn lex_hex_number(source: &[char]) -> Option<FoundToken> {
+pub fn lex_hex_number(source: &[char]) -> Option<FoundToken> {
     // < 3 to avoid accepting 0x alone
     if source.len() < 3 || source[0] != '0' || source[1] != 'x' || !source[2].is_ascii_hexdigit() {
         return None;
@@ -255,7 +262,7 @@ fn lex_plural_digit(src: &[char]) -> Option<FoundToken> {
     let l = src.len();
     let mut i = 0;
 
-    if src.is_empty() || !src[i].is_ascii_alphanumeric() {
+    if src.is_empty() || !src[i].is_alphanumeric() {
         return None;
     }
     i += 1;
@@ -267,7 +274,7 @@ fn lex_plural_digit(src: &[char]) -> Option<FoundToken> {
     if l > i && src[i] == 's' {
         i += 1;
 
-        if l == i || !src[i].is_ascii_alphanumeric() {
+        if l == i || !src[i].is_alphanumeric() {
             return Some(FoundToken {
                 token: TokenKind::Word(None),
                 next_index: i,
@@ -277,7 +284,7 @@ fn lex_plural_digit(src: &[char]) -> Option<FoundToken> {
     None
 }
 
-fn lex_newlines(source: &[char]) -> Option<FoundToken> {
+pub fn lex_newlines(source: &[char]) -> Option<FoundToken> {
     let count = source.iter().take_while(|c| **c == '\n').count();
 
     if count > 0 {
@@ -290,7 +297,7 @@ fn lex_newlines(source: &[char]) -> Option<FoundToken> {
     }
 }
 
-fn lex_tabs(source: &[char]) -> Option<FoundToken> {
+pub fn lex_tabs(source: &[char]) -> Option<FoundToken> {
     let count = source.iter().take_while(|c| **c == '\t').count();
 
     if count > 0 {
@@ -303,7 +310,7 @@ fn lex_tabs(source: &[char]) -> Option<FoundToken> {
     }
 }
 
-fn lex_spaces(source: &[char]) -> Option<FoundToken> {
+pub fn lex_spaces(source: &[char]) -> Option<FoundToken> {
     let count = source.iter().take_while(|c| **c == ' ').count();
 
     if count > 0 {
@@ -316,7 +323,7 @@ fn lex_spaces(source: &[char]) -> Option<FoundToken> {
     }
 }
 
-fn lex_punctuation(source: &[char]) -> Option<FoundToken> {
+pub fn lex_punctuation(source: &[char]) -> Option<FoundToken> {
     if let Some(found) = lex_quote(source) {
         return Some(found);
     }
@@ -330,11 +337,12 @@ fn lex_punctuation(source: &[char]) -> Option<FoundToken> {
     })
 }
 
-/// Specifically deals only with double quotes: ASCII and smart/typographic
+/// Quotation marks: ASCII and typographic double quotes, plus the German/Slovak low
+/// opening mark `„` and the guillemets `« » ‹ ›` used by French, Swiss German and others.
 fn lex_quote(source: &[char]) -> Option<FoundToken> {
     let c = *source.first()?;
 
-    if c == '\"' || c == '“' || c == '”' {
+    if matches!(c, '\"' | '“' | '”' | '„' | '«' | '»' | '‹' | '›') {
         Some(FoundToken {
             next_index: 1,
             token: TokenKind::Punctuation(Punctuation::Quote(Quote { twin_loc: None })),
@@ -345,7 +353,7 @@ fn lex_quote(source: &[char]) -> Option<FoundToken> {
 }
 
 /// Covers cases not covered by the other lints.
-fn lex_catch() -> FoundToken {
+pub fn lex_catch() -> FoundToken {
     FoundToken {
         next_index: 1,
         token: TokenKind::Unlintable,
@@ -355,7 +363,6 @@ fn lex_catch() -> FoundToken {
 #[cfg(test)]
 mod tests {
     use crate::Punctuation;
-    use crate::char_string::char_string;
     use crate::lexing::lex_plural_digit;
 
     use super::lex_english_token;
@@ -402,6 +409,7 @@ mod tests {
         ));
     }
 
+    #[test]
     #[ignore = "Negative numbers are not yet supported"]
     fn lexes_negative_1() {
         let source: Vec<_> = "-1".chars().collect();
@@ -414,6 +422,7 @@ mod tests {
         ));
     }
 
+    #[test]
     #[ignore = "Positive numbers with a leading + are not supported"]
     fn lexes_positive_1() {
         let source: Vec<_> = "+1".chars().collect();
@@ -448,6 +457,31 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn lexes_number_followed_by_text() {
+        for (text, len) in [
+            ("3.5% of users", 3),
+            ("1,200 users", 1),
+            ("10:30am", 2),
+            ("1e5x", 3),
+            ("2.5.6 is a version", 3),
+            ("3.00e8m/s", 6),
+            ("42.", 2),
+        ] {
+            let source: Vec<_> = text.chars().collect();
+            assert!(
+                matches!(
+                    lex_number(&source),
+                    Some(FoundToken {
+                        token: TokenKind::Number(_),
+                        next_index,
+                    }) if next_index == len
+                ),
+                "{text}"
+            );
+        }
     }
 
     #[test]
