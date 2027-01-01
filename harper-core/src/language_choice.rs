@@ -550,6 +550,9 @@ pub fn accounts_for(evidence: Evidence) -> bool {
 /// English has to miss at least three words and half of them all, which keeps English with a
 /// few typos or names out. In a longer text two fifths are enough: English knows many of the
 /// short words of French or Spanish.
+///
+/// English counts no words in a script other than Latin, so a text in Cyrillic or Greek is never
+/// unexplained. No word of it is reported as misspelled either.
 pub fn unexplained(english: Evidence, evidence: &[(String, Evidence)], surroundings: bool) -> bool {
     let Evidence { words, unknown, .. } = english;
     let half = unknown * 2 >= words;
@@ -735,6 +738,7 @@ pub fn languages_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spell::FstDictionary;
 
     fn hints(fallback: &str, detected: &[(&str, f32)]) -> Hints {
         Hints {
@@ -1157,7 +1161,7 @@ mod tests {
         );
     }
 
-    /// A text in a language nobody has, one word per number of `xq`, among `known` English words.
+    /// What English makes of a text with this many words it does not know and it knows.
     fn foreign(unknown: usize, known: usize) -> Evidence {
         e(unknown + known, unknown)
     }
@@ -1176,6 +1180,21 @@ mod tests {
         assert!(unexplained(foreign(1, 1), &[], true));
         assert!(!unexplained(foreign(1, 2), &[], true));
         assert!(!unexplained(foreign(0, 0), &[], true));
+    }
+
+    #[test]
+    fn a_text_in_another_script_has_no_words_to_tell_by() {
+        let dictionary = FstDictionary::curated();
+        for text in [
+            "Това е първото изречение тук.",
+            "Αυτή είναι η πρώτη πρόταση εδώ.",
+        ] {
+            let english = english_evidence(text, &*dictionary);
+            assert_eq!(english.words, 0, "{text}");
+            assert!(!unexplained(english, &[], false));
+        }
+        let latin = english_evidence("Đây là câu đầu tiên.", &*dictionary);
+        assert!(unexplained(latin, &[], false));
     }
 
     #[test]
@@ -1206,8 +1225,8 @@ mod tests {
 
     #[test]
     fn a_text_in_a_language_nobody_has_is_one_unexplained_run() {
-        // Fake English knows every ASCII word, so the text has letters of its own.
-        let text = "Това е първото изречение тук. Да, добре. This is English.";
+        // Fake English knows every ASCII word, so every word of the text has a letter of its own.
+        let text = "Đây là câu đầu tiên. Vâng, đúng. This is English.";
         let mut fake = Fake {
             asked: Vec::new(),
             all: true,
