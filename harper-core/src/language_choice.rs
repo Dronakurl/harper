@@ -183,9 +183,15 @@ pub fn choose(
     };
     // The language knows most of the words, so it is this one; but not when English knows even
     // those it does not: "Nice!", "I agree". Unless only diacritics are missing: "Dam to" is
-    // Slovak.
+    // Slovak. English may miss one word too, a typo or a name, if the language misses at least
+    // two more: "As requested I have rewriten the PR."
     let unless_english = |language: &str, k: Evidence| {
-        let is_english = k.unknown > 0 && english.unknown == 0 && !k.only_diacritics_missing;
+        let english_knows_more = match english.unknown {
+            0 => k.unknown > 0,
+            1 => k.unknown >= 3,
+            _ => false,
+        };
+        let is_english = english_knows_more && !k.only_diacritics_missing;
         if is_english { ENGLISH } else { language }.to_owned()
     };
     // The language knows few of the words. Another candidate may know more of them, unless
@@ -815,6 +821,35 @@ mod tests {
         let h = hints("sk", &[]);
         assert_eq!(choose(&h, 2, e(2, 0), &ev(&[("sk", e(2, 2))])), "en");
         assert_eq!(choose(&h, 2, e(2, 0), &ev(&[("sk", e(2, 1))])), "en");
+    }
+
+    #[test]
+    fn short_english_with_a_typo_in_a_slovak_field_is_english() {
+        // Slovak knows "As", "I", "the" and "PR", which is most of the words.
+        let text = "As requested I have rewriten the PR.";
+        let english = english_evidence(text, &*crate::spell::FstDictionary::curated());
+        assert_eq!(english, e(7, 1));
+        let h = hints("sk", &[]);
+        assert_eq!(choose(&h, 7, english, &ev(&[("sk", e(7, 3))])), "en");
+        // The same where the language is not the one to assume but the one of the field so far.
+        let mut h = hints("de", &[]);
+        h.previous = Some("sk".into());
+        assert_eq!(choose(&h, 7, english, &ev(&[("sk", e(7, 3))])), "en");
+    }
+
+    #[test]
+    fn slovak_with_english_words_stays_slovak() {
+        let h = hints("sk", &[]);
+        // A Slovak note full of English names: English misses one word, Slovak two.
+        assert_eq!(choose(&h, 6, e(6, 1), &ev(&[("sk", e(6, 2))])), "sk");
+        // English misses two, so they are hardly typos.
+        assert_eq!(choose(&h, 9, e(9, 2), &ev(&[("sk", e(9, 4))])), "sk");
+        // Everything Slovak misses is its own, written without diacritics.
+        let sk = Evidence {
+            only_diacritics_missing: true,
+            ..e(7, 3)
+        };
+        assert_eq!(choose(&h, 7, e(7, 1), &ev(&[("sk", sk)])), "sk");
     }
 
     #[test]
