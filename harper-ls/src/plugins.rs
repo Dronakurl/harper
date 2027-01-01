@@ -783,9 +783,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The line and code of each diagnostic `harper-ls` publishes for a Markdown document. The
-    /// server runs as for an editor, because it asks its client for the settings.
-    async fn published(settings: serde_json::Value, text: &str) -> Vec<(u64, String)> {
+    /// The line and code of each diagnostic `harper-ls` publishes for a Markdown document, and
+    /// what it then answers about the document's languages. The server runs as for an editor,
+    /// because it asks its client for the settings.
+    async fn published(
+        settings: serde_json::Value,
+        text: &str,
+    ) -> (Vec<(u64, String)>, serde_json::Value) {
         use serde_json::{Value, json};
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex, split};
         use tower_lsp_server::{LspService, Server};
@@ -797,6 +801,7 @@ mod tests {
         });
         tokio::spawn(Server::new(read, write, socket).serve(service));
 
+        let mut diagnostics = Vec::new();
         let (from_server, mut to_server) = split(editor);
         let mut from_server = BufReader::new(from_server);
         let framed = |mut message: Value| {
@@ -826,7 +831,7 @@ mod tests {
 
             let answers = match message["method"].as_str() {
                 Some("textDocument/publishDiagnostics") => {
-                    return message["params"]["diagnostics"]
+                    diagnostics = message["params"]["diagnostics"]
                         .as_array()
                         .unwrap()
                         .iter()
@@ -835,7 +840,13 @@ mod tests {
                             (line, d["code"].as_str().unwrap_or_default().to_owned())
                         })
                         .collect();
+                    let params = json!({
+                        "command": "HarperDocumentLanguages",
+                        "arguments": ["untitled:note"],
+                    });
+                    vec![json!({ "id": 2, "method": "workspace/executeCommand", "params": params })]
                 }
+                None if message["id"] == 2 => return (diagnostics, message["result"].clone()),
                 Some("workspace/configuration") => {
                     vec![json!({ "id": message["id"], "result": [{ "harper-ls": settings }] })]
                 }
@@ -871,7 +882,7 @@ mod tests {
             "pluginDirectory": dir,
             "userDictPath": dir.join("dictionary.txt"),
         });
-        let diagnostics = tokio::time::timeout(
+        let (diagnostics, languages) = tokio::time::timeout(
             std::time::Duration::from_secs(120),
             published(settings, &text),
         )
@@ -880,6 +891,14 @@ mod tests {
         assert_eq!(
             diagnostics,
             [(0, "Teh".to_owned()), (2, "UnexplainedLanguage".to_owned())]
+        );
+        let position = |line: u32| serde_json::json!({ "line": line, "character": 0 });
+        assert_eq!(
+            languages,
+            serde_json::json!([
+                { "language": "xx", "range": { "start": position(0), "end": position(2) } },
+                { "language": null, "range": { "start": position(2), "end": position(3) } },
+            ])
         );
         let _ = std::fs::remove_dir_all(dir);
     }
