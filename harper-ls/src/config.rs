@@ -76,11 +76,11 @@ pub struct Config {
     pub markdown_options: MarkdownOptions,
     pub dialect: Dialect,
     /// The language to check: `"en"` (built in), a plugin id such as `"de"` (needs a plugin file
-    /// `harper-<language>.wasm` in `plugin_dir`), or `"auto"`, the default, which picks an installed
-    /// plugin whose language the text is written in, and English otherwise.
+    /// `harper-<language>.wasm` in `plugin_dir`), or `"auto"`, the default, which decides sentence by
+    /// sentence between English and the installed plugins.
     pub language: String,
-    /// With `"language": "auto"`, the language of a prose document whose text is too short to
-    /// tell its language and that has no language yet: `"en"`, the default, or a plugin id or name.
+    /// With `"language": "auto"`, the language to assume for text that is too short to tell its
+    /// language: `"en"`, the default, or a plugin id or name.
     pub fallback_language: String,
     /// A dialect of a plugin language that is no English one (`"dialect": "Swiss"`,
     /// `"language": {"German": "Austrian"}`). A `language` that names a dialect (`"Swiss"`,
