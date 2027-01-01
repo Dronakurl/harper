@@ -1,12 +1,23 @@
 use crate::config::{CodeActionConfig, DiagnosticSeverity};
-use crate::diagnostics::{lint_to_code_actions, lints_to_diagnostics};
-use crate::plugins::PluginLinter;
+use crate::diagnostics::{lint_to_code_actions, lints_to_diagnostics, unexplained_to_diagnostics};
+use crate::plugins::{PluginLinter, keep_language};
 use crate::pos_conv::range_to_span;
-use harper_core::linting::{Lint, LintGroup, Linter};
+use harper_core::language_choice::{
+    ENGLISH, Run, document_without_words, without_words, words_of_others,
+};
+use harper_core::linting::{Lint, LintGroup};
 use harper_core::spell::{MergedDictionary, MutableDictionary};
 use harper_core::{Document, IgnoredLints, TokenKind, remove_overlaps_map};
-use harper_core::{Lrc, Token};
+use harper_core::{Lrc, Span, Token};
+use std::collections::BTreeMap;
 use tower_lsp_server::lsp_types::{CodeActionOrCommand, Command, Diagnostic, Range, Uri};
+
+/// A document in more than one language: which stretch is in which, and the plugins of the
+/// ones that are not English.
+pub struct Mixed {
+    pub runs: Vec<Run>,
+    pub plugins: Vec<(String, PluginLinter)>,
+}
 
 pub struct DocumentState {
     pub document: Document,
@@ -15,6 +26,11 @@ pub struct DocumentState {
     pub linter: LintGroup,
     /// Set when the document is in a plugin language; it then replaces `linter`.
     pub plugin: Option<PluginLinter>,
+    /// Set when the document is in several languages; `linter` then checks its English parts.
+    pub mixed: Option<Mixed>,
+    /// Character ranges in a language that neither English nor an installed plugin explains.
+    /// They get one hint each instead of the lints.
+    pub unexplained: Vec<(usize, usize)>,
     /// `en`, or the id of the language plugin that checks this document.
     pub language: String,
     pub language_id: Option<String>,
@@ -23,23 +39,88 @@ pub struct DocumentState {
 }
 
 impl DocumentState {
+    /// Tells the plugins to lint only the given `(start, end)` character ranges.
+    pub fn limit_plugins(&mut self, regions: &[(usize, usize)]) {
+        self.plugin = self.plugin.take().map(|p| p.with_regions(regions.to_vec()));
+        if let Some(mixed) = &mut self.mixed {
+            for (_, plugin) in &mut mixed.plugins {
+                *plugin = plugin.clone().with_regions(regions.to_vec());
+            }
+        }
+    }
+
     pub fn ignore_lint(&mut self, lint: &Lint) {
         self.ignored_lints.ignore_lint(lint, &self.document);
     }
 
-    pub fn generate_diagnostics(&mut self, severity: DiagnosticSeverity) -> Vec<Diagnostic> {
-        let mut lints = match &self.plugin {
-            Some(plugin) => plugin.organized_lints(&self.document.get_full_string()),
-            None => {
-                let temp = self.linter.config.clone();
-                self.linter.config.fill_with_curated();
+    /// The lints of the document, by rule, without those of text no language explains.
+    fn organized_lints(&mut self) -> BTreeMap<String, Vec<Lint>> {
+        let mut lints = self.lints_of_every_language();
+        for list in lints.values_mut() {
+            list.retain(|lint| {
+                !self
+                    .unexplained
+                    .iter()
+                    .any(|&(start, end)| (start..end).contains(&lint.span.start))
+            });
+        }
+        lints
+    }
 
-                let lints = self.linter.organized_lints(&self.document);
+    /// The lints of every language the document is in, by rule.
+    fn lints_of_every_language(&mut self) -> BTreeMap<String, Vec<Lint>> {
+        if let Some(plugin) = &self.plugin {
+            return plugin.organized_lints(&self.document.get_full_string());
+        }
 
-                self.linter.config = temp;
-                lints
-            }
+        let english = self
+            .mixed
+            .as_ref()
+            .is_none_or(|mixed| mixed.runs.iter().any(|run| run.language == ENGLISH));
+        let mut lints = if english {
+            let temp = self.linter.config.clone();
+            self.linter.config.fill_with_curated();
+            let others = self.words_of_others(ENGLISH);
+            let lints = if others.is_empty() {
+                self.linter.organized_lints(&self.document)
+            } else {
+                let document = document_without_words(&self.document, &others, &self.dict);
+                self.linter.organized_lints(&document)
+            };
+            self.linter.config = temp;
+            lints
+        } else {
+            BTreeMap::new()
         };
+
+        if let Some(mixed) = &self.mixed {
+            // Every linter gets the whole document, so that markup and sentences stay what they
+            // are, without the words of paragraphs it has no say in; of what it says, only that
+            // about its own language counts.
+            keep_language(&mut lints, &mixed.runs, ENGLISH);
+            for (language, plugin) in &mixed.plugins {
+                let others = self.words_of_others(language);
+                let text = without_words(self.document.get_source(), &others);
+                let mut own = plugin.organized_lints(&text);
+                keep_language(&mut own, &mixed.runs, language);
+                for (rule, list) in own {
+                    lints.entry(rule).or_default().extend(list);
+                }
+            }
+        }
+
+        lints
+    }
+
+    /// The words the linter of `language` can skip; none in a document in one language.
+    fn words_of_others(&self, language: &str) -> Vec<Span<char>> {
+        self.mixed.as_ref().map_or_else(Vec::new, |mixed| {
+            words_of_others(self.document.get_tokens(), &mixed.runs, language)
+        })
+    }
+
+    pub fn generate_diagnostics(&mut self, severity: DiagnosticSeverity) -> Vec<Diagnostic> {
+        let mut lints = self.organized_lints();
 
         for value in lints.values_mut() {
             self.ignored_lints.remove_ignored(value, &self.document);
@@ -47,13 +128,18 @@ impl DocumentState {
 
         remove_overlaps_map(&mut lints);
 
-        lints_to_diagnostics(
+        let mut diagnostics = lints_to_diagnostics(
             self.document.get_full_content(),
             lints
                 .iter()
                 .map(|(origin_tag, lints)| (origin_tag.as_str(), lints.as_slice())),
             severity,
-        )
+        );
+        diagnostics.extend(unexplained_to_diagnostics(
+            self.document.get_full_content(),
+            &self.unexplained,
+        ));
+        diagnostics
     }
 
     /// Generate code actions results for a selected area.
@@ -62,22 +148,7 @@ impl DocumentState {
         range: Range,
         code_action_config: &CodeActionConfig,
     ) -> Vec<CodeActionOrCommand> {
-        let mut lints = match &self.plugin {
-            Some(plugin) => plugin
-                .organized_lints(&self.document.get_full_string())
-                .into_values()
-                .flatten()
-                .collect(),
-            None => {
-                let temp = self.linter.config.clone();
-                self.linter.config.fill_with_curated();
-
-                let lints = self.linter.lint(&self.document);
-
-                self.linter.config = temp;
-                lints
-            }
-        };
+        let mut lints: Vec<Lint> = self.organized_lints().into_values().flatten().collect();
 
         self.ignored_lints
             .remove_ignored(&mut lints, &self.document);
@@ -122,6 +193,8 @@ impl Default for DocumentState {
             dict: Default::default(),
             linter: Default::default(),
             plugin: None,
+            mixed: None,
+            unexplained: Vec::new(),
             language: "en".to_owned(),
             language_id: Default::default(),
             ignored_lints: Default::default(),

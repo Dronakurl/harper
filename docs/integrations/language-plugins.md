@@ -69,10 +69,11 @@ Copying the file there by hand, named `harper-<language>.wasm`, works just as we
 
 ### `harper-ls`
 
-With the default setting, `"language": "auto"`, `harper-ls` checks each document in the language of an installed plugin when the document (for source code: its comments) is written in that language, and in English otherwise.
+With the default setting, `"language": "auto"`, `harper-ls` decides for each sentence (in source code: of the comments) whether it is in English or in the language of an installed plugin, and checks it in that language.
 A plugin added to the directory, or a new version of one, is used without restarting `harper-ls`.
 
-A document needs about ten words before its language can be told. Until then it is checked in English, or in the language you set as `fallbackLanguage`, useful when most of what you write is in that language:
+Text of fewer than ten words does not always tell its language.
+When its words do not point to another installed language, it is taken for English, or for the language you set as `fallbackLanguage`, useful when most of what you write is in that language:
 
 ```json
 {
@@ -81,6 +82,8 @@ A document needs about ten words before its language can be told. Until then it 
   }
 }
 ```
+
+Text in a language that is not installed gets one hint, `UnexplainedLanguage`, instead of a spelling mistake for nearly every word.
 
 To check every document in one language instead, set `language` to the plugin's id or one of the names it answers to (`harper-cli plugin list` shows them):
 
@@ -103,10 +106,14 @@ See the [language server settings](./language-server.md#Configuration) for the d
 
 ```bash
 harper-cli lint --language <language> notes.md   # in the plugin's language
-harper-cli lint --language auto notes.md         # each file in the language it is written in
+harper-cli lint --language auto notes.md         # each sentence in the language it is written in
+harper-cli lint --language auto --fallback-language <language> notes.md   # the same, with a language for short text
 harper-cli lint --plugin path/to/plugin.wasm notes.md   # with a plugin that is not installed
 harper-cli lint --language <language> --dialect <dialect> notes.md   # in one of the plugin's dialects
 ```
+
+Without `--fallback-language`, short text is taken for the language of your system if a plugin is installed for it, and for English otherwise.
+When part of a file is in a language that is not installed, `harper-cli` leaves it out and says so in a note.
 
 `harper-cli words --language <language>` lists the words a plugin knows, as `harper-cli words` does for English, if the plugin can list them.
 
